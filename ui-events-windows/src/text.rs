@@ -6,7 +6,9 @@
 use std::ptr::null_mut;
 
 use dpi::{Position, Size};
-use ui_events::text::{CompositionState, TextInputEvent, TextInsertEvent, TextRange};
+use ui_events::text::{
+    CompositionState, TextInputEvent, TextInsertEvent, TextRange, TextTargetRange,
+};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::UI::Input::Ime::{
     ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR, GCS_COMPCLAUSE,
@@ -123,7 +125,7 @@ impl ImeContext {
     fn get_composition_cursor(&self, text: &str) -> Option<usize> {
         // SAFETY: `self.himc` is valid.
         let cursor = unsafe { ImmGetCompositionStringW(self.himc, GCS_CURSORPOS, null_mut(), 0) };
-        (cursor >= 0).then(|| text.chars().take(cursor as _).map(char::len_utf8).sum())
+        composition_cursor_utf8_offset(text, cursor)
     }
 
     fn get_composition_string(&self, gcs_mode: u32) -> Option<String> {
@@ -305,6 +307,14 @@ const COMPOSITION_FLAGS: u32 = PREEDIT_FLAGS
     | GCS_RESULTREADSTR
     | GCS_RESULTREADCLAUSE;
 
+/// Convert an IMM32 `GCS_CURSORPOS` UTF-16 code-unit offset into a UTF-8 byte offset.
+fn composition_cursor_utf8_offset(text: &str, cursor_utf16: i32) -> Option<usize> {
+    let cursor_utf16 = u32::try_from(cursor_utf16).ok()?;
+    TextTargetRange::utf16_code_units(cursor_utf16, cursor_utf16)
+        .to_range_in(text)
+        .map(|range| range.start)
+}
+
 fn ime_events(
     flags: u32,
     result: Option<String>,
@@ -386,5 +396,24 @@ mod tests {
             from_wm_char(&mut decoder, u16::from(b'a')),
             Some(TextInputEvent::Insert(TextInsertEvent::new("a")))
         );
+    }
+
+    #[test]
+    fn composition_cursor_converts_utf16_code_units_to_utf8_bytes() {
+        assert_eq!(composition_cursor_utf8_offset("", 0), Some(0));
+        assert_eq!(composition_cursor_utf8_offset("", 1), None);
+
+        assert_eq!(composition_cursor_utf8_offset("日本", 0), Some(0));
+        assert_eq!(composition_cursor_utf8_offset("日本", 1), Some(3));
+        assert_eq!(composition_cursor_utf8_offset("日本", 2), Some(6));
+
+        // '🙂' is 2 UTF-16 code units (a surrogate pair) and 4 UTF-8 bytes.
+        assert_eq!(composition_cursor_utf8_offset("a🙂b", 0), Some(0));
+        assert_eq!(composition_cursor_utf8_offset("a🙂b", 1), Some(1));
+        assert_eq!(composition_cursor_utf8_offset("a🙂b", 2), None);
+        assert_eq!(composition_cursor_utf8_offset("a🙂b", 3), Some(5));
+        assert_eq!(composition_cursor_utf8_offset("a🙂b", 4), Some(6));
+        assert_eq!(composition_cursor_utf8_offset("a🙂b", 5), None);
+        assert_eq!(composition_cursor_utf8_offset("a🙂b", -1), None);
     }
 }
