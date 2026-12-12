@@ -29,6 +29,7 @@ This release has an [MSRV][] of 1.85.
 
 ### Fixed
 
+* Rejected preedit updates leave composition state unchanged. An empty commit clears active preedit once without inserting text.
 * Touch pointer states now preserve the reducer `scale_factor` instead of always reporting `1.0`.
 
 ## [0.3.0][] - 2026-01-18

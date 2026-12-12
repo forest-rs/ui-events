@@ -30,6 +30,10 @@ into the [`ui-events`] model.
 
 The primary entry point is [`WindowEventReducer`].
 
+This adapter requires `std` through winit. For a toolkit that also runs on
+targets without `std`, depend on `ui-events` with default features disabled
+and keep this adapter in the window host.
+
 Call [`WindowEventReducer::reduce`] with nanoseconds in the host clock
 domain so input, timers, frame sampling, submission timestamps, and
 diagnostics can share one timeline.

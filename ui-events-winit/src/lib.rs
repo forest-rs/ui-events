@@ -6,6 +6,10 @@
 //!
 //! The primary entry point is [`WindowEventReducer`].
 //!
+//! This adapter requires `std` through winit. For a toolkit that also runs on
+//! targets without `std`, depend on `ui-events` with default features disabled
+//! and keep this adapter in the window host.
+//!
 //! Call [`WindowEventReducer::reduce`] with nanoseconds in the host clock
 //! domain so input, timers, frame sampling, submission timestamps, and
 //! diagnostics can share one timeline.
@@ -130,18 +134,17 @@ impl WindowEventReducer {
             )),
             WindowEvent::Ime(Ime::Enabled) => None,
             WindowEvent::Ime(Ime::Disabled) => self.end_ime_composition(),
-            WindowEvent::Ime(Ime::Preedit(text, _)) if text.is_empty() => {
+            WindowEvent::Ime(Ime::Preedit(text, _) | Ime::Commit(text)) if text.is_empty() => {
                 self.end_ime_composition()
             }
             WindowEvent::Ime(ime) => {
-                let was_composing = self.ime_composing;
-                self.ime_composing = matches!(ime, Ime::Preedit(text, _) if !text.is_empty());
-                text::from_winit_ime(ime).map(|mut events| {
-                    if was_composing && matches!(ime, Ime::Commit(_)) {
-                        events.insert(0, TextInputEvent::CompositionEnd);
-                    }
-                    WindowEventTranslation::Text(events)
-                })
+                // A rejected preedit must leave the host's last composition intact.
+                let mut events = text::from_winit_ime(ime)?;
+                if self.ime_composing && matches!(ime, Ime::Commit(_)) {
+                    events.insert(0, TextInputEvent::CompositionEnd);
+                }
+                self.ime_composing = matches!(ime, Ime::Preedit(..));
+                Some(WindowEventTranslation::Text(events))
             }
             WindowEvent::CursorEntered { .. } => Some(WindowEventTranslation::Pointer(
                 PointerEvent::Enter(PRIMARY_MOUSE),
@@ -543,6 +546,53 @@ mod tests {
                         if state.text == "ni"
                             && state.selection == Some(ui_events::text::TextRange::new(2, 2))
                 )
+        ));
+    }
+
+    #[test]
+    fn ime_rejected_preedit_does_not_start_composition() {
+        let mut reducer = WindowEventReducer::default();
+        let invalid = WindowEvent::Ime(Ime::Preedit("🙂".into(), Some((1, 1))));
+        assert!(reducer.reduce(1.0, &invalid, 1).is_none());
+        assert!(
+            reducer
+                .reduce(1.0, &WindowEvent::Ime(Ime::Disabled), 2)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ime_empty_commit_clears_only_an_active_composition() {
+        let mut reducer = WindowEventReducer::default();
+        let preedit = WindowEvent::Ime(Ime::Preedit("ni".into(), None));
+        let empty_commit = WindowEvent::Ime(Ime::Commit("".into()));
+        reducer.reduce(1.0, &preedit, 1);
+        assert!(matches!(
+            reducer.reduce(1.0, &empty_commit, 2),
+            Some(WindowEventTranslation::Text(events))
+                if events == [TextInputEvent::CompositionEnd]
+        ));
+        assert!(reducer.reduce(1.0, &empty_commit, 3).is_none());
+        assert!(
+            reducer
+                .reduce(1.0, &WindowEvent::Ime(Ime::Disabled), 4)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ime_clear_before_commit_ends_composition_only_once() {
+        let mut reducer = WindowEventReducer::default();
+        reducer.reduce(1.0, &WindowEvent::Ime(Ime::Preedit("ni".into(), None)), 1);
+        assert!(matches!(
+            reducer.reduce(1.0, &WindowEvent::Ime(Ime::Preedit("".into(), None)), 2),
+            Some(WindowEventTranslation::Text(events))
+                if events == [TextInputEvent::CompositionEnd]
+        ));
+        assert!(matches!(
+            reducer.reduce(1.0, &WindowEvent::Ime(Ime::Commit("に".into())), 3),
+            Some(WindowEventTranslation::Text(events))
+                if events == [TextInputEvent::insert("に")]
         ));
     }
 

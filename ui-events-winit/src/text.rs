@@ -12,6 +12,8 @@ use winit::event::Ime;
 ///
 /// This maps commit and preedit payloads. Lifecycle notifications such as
 /// [`Ime::Enabled`] and [`Ime::Disabled`] are left to the caller.
+/// Returns `None` for a preedit selection that cannot be represented as
+/// an ordered UTF-8 byte range within the composing string.
 ///
 /// `winit` currently exercises only the common cross-platform subset of
 /// [`TextInputEvent`]: committed insertions plus composition updates/end.
@@ -21,14 +23,12 @@ use winit::event::Ime;
 pub fn from_winit_ime(ime: &Ime) -> Option<Vec<TextInputEvent>> {
     match ime {
         Ime::Preedit(text, selection) if !text.is_empty() => {
-            let selection = selection.and_then(|(start, end)| {
-                let start = u32::try_from(start).ok()?;
-                let end = u32::try_from(end).ok()?;
-                Some(TextRange::new(start, end))
-            });
             let state = CompositionState::new(text.to_string());
-            let state = match selection {
-                Some(selection) => state.try_with_selection(selection)?,
+            let state = match *selection {
+                Some((start, end)) => state.try_with_selection(TextRange::new(
+                    u32::try_from(start).ok()?,
+                    u32::try_from(end).ok()?,
+                ))?,
                 None => state,
             };
             Some(vec![TextInputEvent::CompositionUpdate(state)])
@@ -67,6 +67,10 @@ mod tests {
     fn preedit_rejects_invalid_selection_offsets() {
         assert_eq!(
             from_winit_ime(&Ime::Preedit("a🙂b".into(), Some((2, 5)))),
+            None
+        );
+        assert_eq!(
+            from_winit_ime(&Ime::Preedit("ni".into(), Some((0, usize::MAX)))),
             None
         );
     }
