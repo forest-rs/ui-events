@@ -1138,6 +1138,8 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "ui-events",
+ "ui-events-apple-common",
+ "ui-events-web",
 ]
 
 [[package]]
