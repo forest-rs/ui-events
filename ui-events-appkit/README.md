@@ -115,7 +115,11 @@ edit-command protocols.
 - `AppKitKeyboardState` combines AppKit's aggregate modifier flags with
   side-specific virtual key codes. `AppKitInputResponder` uses it so a
   left/right modifier release is reported correctly while its peer remains
-  held.
+  held. Call `clear_keyboard_state` on either responder when its window
+  loses key status, even if the first responder stays the same.
+- `AppKitTextInputResponder` offers key downs to the input context first.
+  Only declined key downs reach the host keyboard fallback. Key releases
+  and modifier changes are delivered independently.
 
 ## Text Notes
 
