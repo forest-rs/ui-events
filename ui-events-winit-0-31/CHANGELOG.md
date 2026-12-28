@@ -20,6 +20,9 @@ This release has an [MSRV][] of 1.89.
 
 ### Fixed
 
+* Count completed taps per pointer type, device and button. Preserve a released touch across leave and clear held state on focus loss.
+* Report fallback pressure for a pressed mouse button.
+
 * Rejected preedit updates preserve composition state, including when the offset exceeds the portable range.
 
 ### Added
