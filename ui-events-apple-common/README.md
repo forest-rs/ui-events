@@ -45,6 +45,7 @@ decide which platform callbacks should become which high-level events.
 - Modifier helpers build [`Modifiers`] from platform modifier bits.
 - [`EventDisposition`] tells responder adapters whether to continue native
   event routing after a host callback.
+- Keyboard helpers preserve Apple-produced logical key strings and dead keys.
 - State helpers build [`PointerState`] and [`ScrollDelta`] from finite raw
   values already extracted by an adapter crate.
 - Text helpers build [`TextInputEvent`] values from UTF-16 ranges used by

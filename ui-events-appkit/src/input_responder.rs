@@ -5,6 +5,7 @@
 //! keyboard input.
 
 use alloc::boxed::Box;
+use core::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -13,7 +14,7 @@ use ui_events::keyboard::KeyboardEvent;
 use ui_events::pointer::PointerEvent;
 use ui_events_apple_common::EventDisposition;
 
-use crate::{keyboard_event_from_nsevent, pointer_event_from_nsevent_at_position};
+use crate::{AppKitKeyboardState, AppKitPointerState};
 
 /// Host-side event sink for [`AppKitInputResponder`].
 pub trait AppKitInputResponderHost {
@@ -42,6 +43,8 @@ pub trait AppKitInputResponderHost {
 #[doc(hidden)]
 pub struct InputResponderState {
     host: Box<dyn AppKitInputResponderHost>,
+    keyboard: RefCell<AppKitKeyboardState>,
+    pointer: RefCell<AppKitPointerState>,
 }
 
 impl core::fmt::Debug for InputResponderState {
@@ -232,7 +235,11 @@ impl AppKitInputResponder {
     /// Create a reusable `AppKit` responder for pointer, scroll, gesture,
     /// tablet, and keyboard input.
     pub fn new(mtm: MainThreadMarker, host: Box<dyn AppKitInputResponderHost>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(InputResponderState { host });
+        let this = Self::alloc(mtm).set_ivars(InputResponderState {
+            host,
+            keyboard: RefCell::default(),
+            pointer: RefCell::default(),
+        });
         // SAFETY: `NSResponder` has no additional initialization requirements.
         unsafe { msg_send![super(this), init] }
     }
@@ -242,11 +249,26 @@ impl AppKitInputResponder {
     ///
     /// Events this adapter cannot translate are [`EventDisposition::Unhandled`].
     pub fn handle_keyboard_nsevent(&self, event: &NSEvent) -> EventDisposition {
-        if let Some(event) = keyboard_event_from_nsevent(event) {
+        // Host callbacks can reenter the responder.
+        let event = self.ivars().keyboard.borrow_mut().event_from_nsevent(event);
+        if let Some(event) = event {
             self.ivars().host.handle_keyboard_event(event)
         } else {
             EventDisposition::Unhandled
         }
+    }
+
+    /// Clear state retained across keyboard callbacks.
+    ///
+    /// Hosts should call this after focus loss if AppKit may omit matching
+    /// modifier-release callbacks.
+    pub fn clear_keyboard_state(&self) {
+        self.ivars().keyboard.borrow_mut().clear();
+    }
+
+    /// Clear tablet tools if the host may have missed proximity exits.
+    pub fn clear_pointer_state(&self) {
+        self.ivars().pointer.borrow_mut().clear();
     }
 
     /// Translate an `AppKit` pointer-related `NSEvent`, forward it to the host,
@@ -255,12 +277,13 @@ impl AppKitInputResponder {
     /// Events this adapter cannot translate are [`EventDisposition::Unhandled`].
     pub fn handle_pointer_nsevent(&self, event: &NSEvent) -> EventDisposition {
         let (x, y) = self.ivars().host.pointer_position(event);
-        if let Some(event) = pointer_event_from_nsevent_at_position(
-            event,
-            self.ivars().host.pointer_scale_factor(),
-            x,
-            y,
-        ) {
+        let scale = self.ivars().host.pointer_scale_factor();
+        let event = self
+            .ivars()
+            .pointer
+            .borrow_mut()
+            .event_from_nsevent_at_position(event, scale, x, y);
+        if let Some(event) = event {
             self.ivars().host.handle_pointer_event(event)
         } else {
             EventDisposition::Unhandled

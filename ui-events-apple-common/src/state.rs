@@ -39,11 +39,12 @@ pub fn pointer_state_from_raw(
     };
     let buttons = buttons_from_bitmask(buttons_mask);
     let default_pressure = if buttons.is_empty() { 0.0 } else { 0.5 };
-    let pressure = f64_to_f32(finite_option_or(pressure, default_pressure));
-    let tangential_pressure = f64_to_f32(finite_option_or(tangential_pressure, 0.0));
+    let pressure = f64_to_f32(finite_option_or(pressure, default_pressure).clamp(0.0, 1.0));
+    let tangential_pressure =
+        f64_to_f32(finite_option_or(tangential_pressure, 0.0).clamp(-1.0, 1.0));
     let contact_geometry = PhysicalSize {
-        width: non_negative_finite_option_or(contact_w_points, 1.0) * scale_factor,
-        height: non_negative_finite_option_or(contact_h_points, 1.0) * scale_factor,
+        width: contact_dimension_from_points(contact_w_points, scale_factor),
+        height: contact_dimension_from_points(contact_h_points, scale_factor),
     };
     PointerState {
         time: secs_to_ns_u64(timestamp_secs),
@@ -128,10 +129,10 @@ fn finite_option_or(value: Option<f64>, fallback: f64) -> f64 {
 }
 
 #[inline]
-fn non_negative_finite_option_or(value: Option<f64>, fallback: f64) -> f64 {
+fn contact_dimension_from_points(value: Option<f64>, scale_factor: f64) -> f64 {
     value
         .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(fallback)
+        .map_or(1.0, |value| value * scale_factor)
 }
 
 #[cfg(test)]
@@ -165,6 +166,63 @@ mod tests {
         assert_eq!(state.contact_geometry.width, 1.0);
         assert_eq!(state.contact_geometry.height, 1.0);
         assert_eq!(state.time, 0);
+    }
+
+    #[test]
+    fn finite_pressure_values_stay_within_the_pointer_contract() {
+        for (raw, pressure, tangential) in [(2.0, 1.0, 1.0), (-2.0, 0.0, -1.0)] {
+            let state = pointer_state_from_raw(
+                0.0,
+                0.0,
+                1.0,
+                0,
+                false,
+                false,
+                false,
+                false,
+                Some(raw),
+                Some(raw),
+                None,
+                None,
+                0.0,
+                0,
+            );
+            assert_eq!(state.pressure, pressure);
+            assert_eq!(state.tangential_pressure, tangential);
+        }
+    }
+
+    #[test]
+    fn missing_contact_geometry_is_one_physical_pixel() {
+        let state = pointer_state_from_raw(
+            0.0, 0.0, 2.0, 0, false, false, false, false, None, None, None, None, 0.0, 0,
+        );
+
+        assert_eq!(state.contact_geometry.width, 1.0);
+        assert_eq!(state.contact_geometry.height, 1.0);
+    }
+
+    #[test]
+    fn reported_contact_geometry_scales_from_points() {
+        let state = pointer_state_from_raw(
+            0.0,
+            0.0,
+            1.5,
+            0,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            Some(3.0),
+            Some(4.0),
+            0.0,
+            0,
+        );
+
+        assert_eq!(state.contact_geometry.width, 4.5);
+        assert_eq!(state.contact_geometry.height, 6.0);
     }
 
     #[test]

@@ -6,9 +6,9 @@
 use ui_events::edit::EditCommandEvent;
 use ui_events::pointer::PointerOrientation;
 pub use ui_events_apple_common::{
-    buttons_from_bitmask, modifiers_from_bools, pointer_info_from_platform_ids,
-    pointer_info_primary_for_type, pointer_scroll_delta_from_raw, pointer_state_from_raw,
-    try_from_button_index,
+    buttons_from_bitmask, key_from_apple_strings, modifiers_from_bools,
+    pointer_info_from_platform_ids, pointer_info_primary_for_type, pointer_scroll_delta_from_raw,
+    pointer_state_from_raw, try_from_button_index,
 };
 
 #[cfg(feature = "std")]

@@ -53,8 +53,9 @@
 //! - Mouse button down/up click counts use AppKit's `clickCount` directly.
 //!   Other pointer event kinds, including scroll events, use `0` without
 //!   querying click metadata from AppKit.
-//! - Mouse events may query AppKit tablet metadata when AppKit reports tablet
-//!   mouse-event subtypes. Scroll events do not query tablet metadata.
+//! - Mouse events with AppKit's tablet subtype retain pen identity, pressure,
+//!   tangential pressure, orientation, and eraser contact state. Scroll events
+//!   do not query tablet metadata.
 //! - Tablet tilt uses AppKit's `NSEvent::tilt` fractions, where `0.0` is
 //!   perpendicular and `1.0` is parallel to the surface along that axis.
 //!
@@ -77,16 +78,22 @@
 //!
 //! ## Tablet Events
 //!
-//! - `NSEventType::TabletPoint` maps to [`PointerType::Pen`] with pressure,
-//!   tangential pressure, and orientation derived from AppKit tilt fractions.
+//! - `AppKitInputResponder` tracks tool type and persistent identity from
+//!   proximity events. Custom hosts should use one `AppKitPointerState` per
+//!   input stream and clear it if proximity exits may have been missed.
+//! - Point events use the AppKit device ID for pointer identity. Without a
+//!   prior proximity event, including in the stateless helpers, they default
+//!   to a pen without a persistent ID. Pressure, tangential pressure, and tilt
+//!   come from each point sample.
 //! - `NSEventType::TabletProximity` maps to `PointerEvent::Enter` or
 //!   `PointerEvent::Leave` based on `isEnteringProximity`.
 //!
 //! ## Keyboard Notes
 //!
-//! - `flagsChanged` uses aggregate modifier flags. Releasing one side of a
-//!   modifier while the other side remains held may still report the key as
-//!   down until this adapter grows device-dependent left/right modifier masks.
+//! - `AppKitKeyboardState` combines AppKit's aggregate modifier flags with
+//!   side-specific virtual key codes. `AppKitInputResponder` uses it so a
+//!   left/right modifier release is reported correctly while its peer remains
+//!   held.
 //!
 //! ## Text Notes
 //!
@@ -121,7 +128,6 @@
 //! raw values (e.g. coordinates, button number, modifier booleans) without
 //! pulling in AppKit types in your own code.
 //!
-//! [`PointerType::Pen`]: ui_events::pointer::PointerType::Pen
 //! [`ScrollDelta::LineDelta`]: ui_events::ScrollDelta::LineDelta
 //! [`ScrollDelta::PixelDelta`]: ui_events::ScrollDelta::PixelDelta
 //! [`TextInputEvent`]: ui_events::text::TextInputEvent
@@ -147,11 +153,11 @@ pub mod text_host;
 pub mod text_input_responder;
 #[cfg(target_os = "macos")]
 pub use appkit::{
-    composition_end_event, composition_update_event_from_nsobject,
-    composition_update_event_from_nsobject_and_ranges, edit_command_event_from_selector,
-    insert_text_event_from_nsobject, insert_text_event_from_nsobject_and_replacement_range,
-    keyboard_event_from_nsevent, pointer_event_from_nsevent,
-    pointer_event_from_nsevent_at_position,
+    AppKitKeyboardState, AppKitPointerState, composition_end_event,
+    composition_update_event_from_nsobject, composition_update_event_from_nsobject_and_ranges,
+    edit_command_event_from_selector, insert_text_event_from_nsobject,
+    insert_text_event_from_nsobject_and_replacement_range, keyboard_event_from_nsevent,
+    pointer_event_from_nsevent, pointer_event_from_nsevent_at_position,
 };
 #[cfg(target_os = "macos")]
 pub use input_responder::{AppKitInputResponder, AppKitInputResponderHost};

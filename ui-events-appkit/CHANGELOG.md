@@ -21,6 +21,10 @@ This release has an [MSRV][] of 1.85.
 ### Changed
 
 - Use `NSTextInputClient`’s `setMarkedText:selectedRange:replacementRange:` for marked text. The responder no longer implements the deprecated two-argument selector.
+- Return `EventDisposition` from host input callbacks so unhandled input can continue through AppKit.
+- Preserve full logical key strings, including composed characters and dead keys.
+- Mouse events carrying tablet samples retain pen data. Pointer IDs now derive from AppKit’s device ID. Use `AppKitInputResponder` or keep an `AppKitPointerState` per stream to identify erasers and persistent tools from proximity events. Clear it after missed exits.
+- Both responders track left and right modifiers independently. Clear keyboard state on focus loss when using `AppKitInputResponder`.
 
 ### Added
 

@@ -18,6 +18,10 @@ This release has an [MSRV][] of 1.85.
 
 - Pass Foundation’s `NSNotFound` to omit the marked-text selection. An invalid range now rejects the update.
 
+### Changed
+
+- Preserve multi-scalar logical key strings and report empty produced strings as dead keys.
+
 ### Added
 
 - UIKit touch, remote, and keyboard adapter helpers.

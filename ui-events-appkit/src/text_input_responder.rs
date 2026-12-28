@@ -4,7 +4,7 @@
 //! Reusable AppKit responder for keyboard, IME, and edit-command callbacks.
 
 use alloc::boxed::Box;
-use core::cell::OnceCell;
+use core::cell::{OnceCell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -23,9 +23,9 @@ use ui_text_input::{
 };
 
 use crate::appkit::{
-    composition_end_event, composition_update_event_from_nsobject_and_ranges,
+    AppKitKeyboardState, composition_end_event, composition_update_event_from_nsobject_and_ranges,
     edit_command_event_from_selector, insert_text_event_from_nsobject,
-    insert_text_event_from_nsobject_and_replacement_range, keyboard_event_from_nsevent,
+    insert_text_event_from_nsobject_and_replacement_range,
 };
 use crate::text_host::{
     attributed_substring_for_proposed_range_from_host, character_index_for_point_from_host,
@@ -67,6 +67,7 @@ pub trait AppKitTextInputResponderHost:
 #[doc(hidden)]
 pub struct TextInputResponderState {
     host: Box<dyn AppKitTextInputResponderHost>,
+    keyboard: RefCell<AppKitKeyboardState>,
     input_context: OnceCell<Retained<NSTextInputContext>>,
 }
 
@@ -74,6 +75,7 @@ impl core::fmt::Debug for TextInputResponderState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TextInputResponderState")
             .field("host", &"<dyn AppKitTextInputResponderHost>")
+            .field("keyboard", &self.keyboard)
             .field("input_context", &self.input_context.get().is_some())
             .finish()
     }
@@ -108,6 +110,7 @@ define_class!(
             // SAFETY: This invokes the overridden method on `NSResponder`.
             let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
             if resigned {
+                self.ivars().keyboard.borrow_mut().clear();
                 self.with_input_context(|input_context| input_context.deactivate());
             }
             resigned
@@ -298,6 +301,7 @@ impl AppKitTextInputResponder {
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TextInputResponderState {
             host,
+            keyboard: RefCell::default(),
             input_context: OnceCell::new(),
         });
         // SAFETY: `NSResponder` has no additional initialization requirements.
@@ -317,7 +321,8 @@ impl AppKitTextInputResponder {
     ///
     /// Events this adapter cannot translate are [`EventDisposition::Unhandled`].
     pub fn handle_keyboard_nsevent(&self, event: &NSEvent) -> EventDisposition {
-        keyboard_event_from_nsevent(event).map_or(EventDisposition::Unhandled, |event| {
+        let event = self.ivars().keyboard.borrow_mut().event_from_nsevent(event);
+        event.map_or(EventDisposition::Unhandled, |event| {
             self.ivars().host.handle_keyboard_event(event)
         })
     }

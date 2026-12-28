@@ -492,18 +492,7 @@ pub fn keyboard_event_from_uikey(press: &UIPress, key: &UIKey) -> Option<Keyboar
     let modifiers = map::modifiers_from_uikit_modifier_bits(modifier_bits);
 
     let characters = key.characters().to_string();
-    let key_value = if let Some(named) = named {
-        Key::Named(named)
-    } else if characters.chars().count() == 1 {
-        Key::Character(characters)
-    } else {
-        let unmodified = key.charactersIgnoringModifiers().to_string();
-        if unmodified.chars().count() == 1 {
-            Key::Character(unmodified)
-        } else {
-            Key::Named(NamedKey::Unidentified)
-        }
-    };
+    let key_value = map::key_from_apple_strings(named, Some(&characters), None);
 
     Some(KeyboardEvent {
         state,
