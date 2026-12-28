@@ -41,8 +41,8 @@ use ui_events::{
     ScrollDelta,
     keyboard::KeyboardEvent,
     pointer::{
-        PointerButtonEvent, PointerEvent, PointerGesture, PointerGestureEvent, PointerId,
-        PointerInfo, PointerScrollEvent, PointerState, PointerType, PointerUpdate,
+        PointerButton, PointerButtonEvent, PointerEvent, PointerGesture, PointerGestureEvent,
+        PointerId, PointerInfo, PointerScrollEvent, PointerState, PointerType, PointerUpdate,
     },
     text::TextInputEvent,
 };
@@ -59,6 +59,7 @@ use winit::{
 /// [`KeyboardEvent`], and text-input event batches.
 ///
 /// This handles:
+///  - [`Focused`][`WindowEvent::Focused`] (reset pointer and modifier state on focus loss)
 ///  - [`ModifiersChanged`][`WindowEvent::ModifiersChanged`]
 ///  - [`KeyboardInput`][`WindowEvent::KeyboardInput`]
 ///  - [`Ime`][`WindowEvent::Ime`]
@@ -124,6 +125,14 @@ impl WindowEventReducer {
         self.primary_state.scale_factor = scale_factor;
 
         match we {
+            WindowEvent::Focused(false) => {
+                self.counter.taps.clear();
+                self.modifiers = ModifiersState::default();
+                self.primary_state.modifiers = Default::default();
+                self.primary_state.buttons = Default::default();
+                self.primary_state.pressure = 0.0;
+                None
+            }
             WindowEvent::ModifiersChanged(m) => {
                 self.modifiers = m.state();
                 self.primary_state.modifiers = keyboard::from_winit_modifier_state(self.modifiers);
@@ -175,6 +184,7 @@ impl WindowEventReducer {
                     self.primary_state.buttons.insert(button);
                 }
 
+                self.primary_state.pressure = 0.5;
                 Some(WindowEventTranslation::Pointer(self.counter.attach_count(
                     scale_factor,
                     PointerEvent::Down(PointerButtonEvent {
@@ -194,6 +204,9 @@ impl WindowEventReducer {
                     self.primary_state.buttons.remove(button);
                 }
 
+                if self.primary_state.buttons.is_empty() {
+                    self.primary_state.pressure = 0.0;
+                }
                 Some(WindowEventTranslation::Pointer(self.counter.attach_count(
                     scale_factor,
                     PointerEvent::Up(PointerButtonEvent {
@@ -255,8 +268,22 @@ impl WindowEventReducer {
                         0.0
                     } else {
                         match force {
-                            Some(Force::Calibrated { force, .. }) => (force * 0.5) as f32,
-                            Some(Force::Normalized(q)) => *q as f32,
+                            Some(Force::Calibrated {
+                                force,
+                                max_possible_force,
+                                altitude_angle,
+                            }) if force.is_finite()
+                                && max_possible_force.is_finite()
+                                && *max_possible_force > 0.0 =>
+                            {
+                                // Match the UIKit adapter. A stylus reports force along
+                                // its axis, so project it onto the surface normal.
+                                let projection = altitude_angle
+                                    .filter(|a| a.is_finite())
+                                    .map_or(1.0, |angle| angle.sin().clamp(0.0, 1.0));
+                                ((force / max_possible_force).clamp(0.0, 1.0) * projection) as f32
+                            }
+                            Some(Force::Normalized(q)) if q.is_finite() => q.clamp(0.0, 1.0) as f32,
                             _ => 0.5,
                         }
                     },
@@ -331,19 +358,12 @@ pub enum WindowEventTranslation {
 
 #[derive(Clone, Debug)]
 struct TapState {
-    /// Pointer ID used to attach tap counts to [`PointerEvent::Move`].
-    pointer_id: Option<PointerId>,
-    /// Nanosecond timestamp when the tap went Down.
-    down_time: u64,
-    /// Nanosecond timestamp when the tap went Up.
-    ///
-    /// Resets to `down_time` when tap goes Down.
-    up_time: u64,
-    /// The local tap count as of the last Down phase.
+    pointer: PointerInfo,
+    button: Option<PointerButton>,
+    /// Release time in nanoseconds. A held button or contact has no release yet.
+    up_time: Option<u64>,
     count: u8,
-    /// x coordinate.
     x: f64,
-    /// y coordinate.
     y: f64,
 }
 
@@ -353,141 +373,80 @@ struct TapCounter {
 }
 
 impl TapCounter {
-    /// Enhance a [`PointerEvent`] with a `count`.
-    fn attach_count(&mut self, scale_factor: f64, e: PointerEvent) -> PointerEvent {
-        match e {
-            PointerEvent::Down(mut event) => {
-                let pointer_id = event.pointer.pointer_id;
-                let position = event.state.position;
-                let time = event.state.time;
-
-                let slop = match event.pointer.pointer_type {
-                    // This is on the low side of double tap slop, validated
-                    // experimentally to work on a few touchscreen laptops.
+    /// Enhance a pointer event with its click or tap count.
+    fn attach_count(&mut self, scale_factor: f64, mut event: PointerEvent) -> PointerEvent {
+        match &mut event {
+            PointerEvent::Down(e) => {
+                let time = e.state.time;
+                let position = e.state.position;
+                let slop = match e.pointer.pointer_type {
                     PointerType::Touch => 12.0,
                     PointerType::Pen => 6.0,
-                    // This is slightly more forgiving than the default on Windows for mice.
-                    // In order to make the slop calculation more similar between devices,
-                    // this uses a slightly different method than Windows, which tests if the
-                    // tap is in a box, rather than in a circle, centered on the anchor point.
                     _ => 2.0,
                 } * core::f64::consts::SQRT_2
                     * scale_factor;
 
-                if let Some(tap) =
-                    self.taps.iter_mut().find(|TapState { x, y, up_time, .. }| {
-                        let dx = (x - position.x).abs();
-                        let dy = (y - position.y).abs();
-                        (dx * dx + dy * dy).sqrt() < slop && (up_time + 500_000_000) > time
-                    })
-                {
-                    let count = tap.count + 1;
-                    event.state.count = count;
-                    tap.count = count;
-                    tap.pointer_id = pointer_id;
-                    tap.down_time = time;
-                    tap.up_time = time;
-                    tap.x = position.x;
-                    tap.y = position.y;
-                } else {
-                    let s = TapState {
-                        pointer_id,
-                        down_time: time,
-                        up_time: time,
-                        count: 1,
-                        x: position.x,
-                        y: position.y,
-                    };
-                    if let Some(t) = self
-                        .taps
-                        .iter_mut()
-                        .find(|state| state.pointer_id == pointer_id)
-                    {
-                        *t = s;
-                    } else {
-                        self.taps.push(s);
-                    }
-                    event.state.count = 1;
-                };
-                self.clear_expired(time);
-                PointerEvent::Down(event)
+                self.taps.retain(|tap| {
+                    tap.up_time
+                        .is_none_or(|up| time.saturating_sub(up) < 500_000_000)
+                });
+                // A new touch can have a fresh contact ID on the same device.
+                // Only a completed tap can start a multi-tap sequence.
+                let previous = self.taps.iter().rposition(|tap| {
+                    tap.up_time.is_some()
+                        && tap.button == e.button
+                        && tap.pointer.pointer_type == e.pointer.pointer_type
+                        && tap.pointer.persistent_device_id == e.pointer.persistent_device_id
+                        && (tap.pointer.pointer_id == e.pointer.pointer_id
+                            || e.pointer.pointer_type == PointerType::Touch)
+                        && (tap.x - position.x).hypot(tap.y - position.y) < slop
+                });
+                let count = previous.map_or(1, |i| self.taps.remove(i).count.saturating_add(1));
+                self.taps
+                    .retain(|tap| tap.pointer != e.pointer || tap.button != e.button);
+                self.taps.push(TapState {
+                    pointer: e.pointer,
+                    button: e.button,
+                    up_time: None,
+                    count,
+                    x: position.x,
+                    y: position.y,
+                });
+                e.state.count = count;
             }
-            PointerEvent::Up(mut event) => {
-                let p_id = event.pointer.pointer_id;
-                if let Some(tap) = self.taps.iter_mut().find(|state| state.pointer_id == p_id) {
-                    tap.up_time = event.state.time;
-                    event.state.count = tap.count;
+            PointerEvent::Up(e) => {
+                if let Some(tap) = self.taps.iter_mut().find(|tap| {
+                    tap.pointer == e.pointer && tap.button == e.button && tap.up_time.is_none()
+                }) {
+                    tap.up_time = Some(e.state.time);
+                    e.state.count = tap.count;
                 }
-                PointerEvent::Up(event)
             }
-            PointerEvent::Move(PointerUpdate {
-                pointer,
-                mut current,
-                mut coalesced,
-                mut predicted,
-            }) => {
-                if let Some(TapState { count, .. }) = self
+            PointerEvent::Move(update) => {
+                if let Some(tap) = self
                     .taps
                     .iter()
-                    .find(
-                        |TapState {
-                             pointer_id,
-                             down_time,
-                             up_time,
-                             ..
-                         }| {
-                            *pointer_id == pointer.pointer_id && down_time == up_time
-                        },
-                    )
-                    .cloned()
+                    .rev()
+                    .find(|tap| tap.pointer == update.pointer && tap.up_time.is_none())
                 {
-                    current.count = count;
-                    for event in coalesced.iter_mut() {
-                        event.count = count;
+                    update.current.count = tap.count;
+                    for sample in update.coalesced.iter_mut().chain(&mut update.predicted) {
+                        sample.count = tap.count;
                     }
-                    for event in predicted.iter_mut() {
-                        event.count = count;
-                    }
-                    PointerEvent::Move(PointerUpdate {
-                        pointer,
-                        current,
-                        coalesced,
-                        predicted,
-                    })
-                } else {
-                    PointerEvent::Move(PointerUpdate {
-                        pointer,
-                        current,
-                        coalesced,
-                        predicted,
-                    })
                 }
             }
-            PointerEvent::Cancel(p) => {
-                self.taps
-                    .retain(|TapState { pointer_id, .. }| *pointer_id != p.pointer_id);
-                PointerEvent::Cancel(p)
-            }
+            PointerEvent::Cancel(p) => self.taps.retain(|tap| tap.pointer != *p),
             PointerEvent::Leave(p) => {
-                self.taps
-                    .retain(|TapState { pointer_id, .. }| *pointer_id != p.pointer_id);
-                PointerEvent::Leave(p)
+                // Touch normally leaves after release. Preserve a completed tap
+                // for the next contact while dropping any interrupted one.
+                self.taps.retain(|tap| {
+                    tap.pointer != *p
+                        || (p.pointer_type == PointerType::Touch && tap.up_time.is_some())
+                });
             }
-            e
-            @ (PointerEvent::Enter(..) | PointerEvent::Scroll(..) | PointerEvent::Gesture(..)) => e,
+            _ => {}
         }
-    }
-
-    /// Clear expired taps.
-    ///
-    /// `t` is the time of the last received event.
-    /// All events have the same time base on Android, so this is valid here.
-    fn clear_expired(&mut self, t: u64) {
-        self.taps.retain(
-            |TapState {
-                 down_time, up_time, ..
-             }| { down_time == up_time || (up_time + 500_000_000) > t },
-        );
+        event
     }
 }
 
@@ -687,6 +646,8 @@ mod tests {
             panic!("expected second pointer down");
         };
 
+        assert_eq!(first.state.pressure, 0.5);
+        assert_eq!(up.state.pressure, 0.0);
         assert_eq!(first.state.time, 1_000);
         assert_eq!(first.state.count, 1);
         assert_eq!(up.state.time, 2_000);
@@ -703,6 +664,59 @@ mod tests {
 
         let _ = reducer.reduce(1.0, &cursor_moved(1.0, 1.0), 2_000);
         let _ = reducer.reduce(1.0, &cursor_moved(2.0, 2.0), 1_000);
+    }
+
+    #[test]
+    fn touch_pressure_is_normalized_and_clears_on_release() {
+        let mut reducer = WindowEventReducer::default();
+        let mut pressure = |phase, force| {
+            let touch = WindowEvent::Touch(Touch {
+                device_id: device_id(),
+                phase,
+                location: PhysicalPosition::new(3.0, 4.0),
+                force: Some(force),
+                id: 7,
+            });
+            match reducer.reduce(1.0, &touch, 1) {
+                Some(WindowEventTranslation::Pointer(
+                    PointerEvent::Down(e) | PointerEvent::Up(e),
+                )) => e.state.pressure,
+                Some(WindowEventTranslation::Pointer(PointerEvent::Move(e))) => e.current.pressure,
+                _ => panic!("expected touch event"),
+            }
+        };
+        let calibrated = |max_possible_force, altitude_angle| Force::Calibrated {
+            force: 4.0,
+            max_possible_force,
+            altitude_angle,
+        };
+        use TouchPhase::*;
+        assert_eq!(pressure(Started, calibrated(8.0, None)), 0.5);
+        assert_eq!(
+            pressure(Moved, calibrated(8.0, Some(core::f64::consts::FRAC_PI_6))),
+            0.25
+        );
+        assert_eq!(pressure(Moved, calibrated(0.0, None)), 0.5);
+        assert_eq!(pressure(Moved, Force::Normalized(f64::NAN)), 0.5);
+        assert_eq!(pressure(Moved, Force::Normalized(-1.0)), 0.0);
+        assert_eq!(pressure(Moved, Force::Normalized(1.8)), 1.0);
+        assert_eq!(pressure(Ended, calibrated(8.0, None)), 0.0);
+    }
+
+    #[test]
+    fn focus_loss_clears_held_mouse_buttons_and_tap_history() {
+        let mut reducer = WindowEventReducer::default();
+        let down = mouse_input(ElementState::Pressed, MouseButton::Left);
+        reducer.reduce(1.0, &down, 1);
+        reducer.reduce(1.0, &WindowEvent::Focused(false), 2);
+        let Some(WindowEventTranslation::Pointer(PointerEvent::Move(update))) =
+            reducer.reduce(1.0, &cursor_moved(0.0, 0.0), 3)
+        else {
+            panic!("expected move")
+        };
+        assert!(update.current.buttons.is_empty());
+        assert_eq!(update.current.count, 0);
+        assert!(reducer.counter.taps.is_empty());
     }
 
     #[test]
@@ -727,5 +741,103 @@ mod tests {
         assert_eq!(down.state.scale_factor, 1.5);
         assert_eq!(down.state.position, PhysicalPosition::new(3.0, 4.0));
         assert_eq!(down.state.pressure, 0.75);
+    }
+}
+
+#[cfg(test)]
+mod tap_regression {
+    use super::TapCounter;
+    use ui_events::pointer::{
+        PointerButton, PointerButtonEvent, PointerEvent, PointerId, PointerInfo, PointerState,
+        PointerType,
+    };
+
+    fn edge(
+        c: &mut TapCounter,
+        id: u64,
+        button: Option<PointerButton>,
+        time: u64,
+        down: bool,
+    ) -> u8 {
+        let e = PointerButtonEvent {
+            pointer: PointerInfo {
+                pointer_id: PointerId::new(id),
+                persistent_device_id: None,
+                pointer_type: if button.is_some() {
+                    PointerType::Mouse
+                } else {
+                    PointerType::Touch
+                },
+            },
+            button,
+            state: PointerState {
+                time,
+                ..Default::default()
+            },
+        };
+        let e = if down {
+            PointerEvent::Down(e)
+        } else {
+            PointerEvent::Up(e)
+        };
+        match c.attach_count(1.0, e) {
+            PointerEvent::Down(e) | PointerEvent::Up(e) => e.state.count,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn simultaneous_contacts_are_independent() {
+        let c = &mut TapCounter::default();
+        assert_eq!(edge(c, 2, None, 1, true), 1);
+        assert_eq!(edge(c, 3, None, 2, true), 1);
+        assert_eq!(edge(c, 2, None, 3, false), 1);
+        assert_eq!(edge(c, 3, None, 4, false), 1);
+    }
+
+    #[test]
+    fn separate_buttons_do_not_form_a_double_click() {
+        let c = &mut TapCounter::default();
+        edge(c, 1, Some(PointerButton::Primary), 1, true);
+        edge(c, 1, Some(PointerButton::Primary), 2, false);
+        assert_eq!(edge(c, 1, Some(PointerButton::Secondary), 3, true), 1);
+    }
+
+    #[test]
+    fn released_mouse_and_new_touch_are_distinct() {
+        let c = &mut TapCounter::default();
+        edge(c, 1, Some(PointerButton::Primary), 1, true);
+        edge(c, 1, Some(PointerButton::Primary), 2, false);
+        assert_eq!(edge(c, 2, None, 3, true), 1);
+    }
+
+    #[test]
+    fn repeated_taps_saturate() {
+        let c = &mut TapCounter::default();
+        for i in 0..256 {
+            let count = edge(c, 2, None, 2 * i, true);
+            assert_eq!(count, (i + 1).min(255) as u8);
+            edge(c, 2, None, 2 * i + 1, false);
+        }
+    }
+    #[test]
+    fn touch_leave_preserves_a_completed_tap_across_ids() {
+        let c = &mut TapCounter::default();
+        edge(c, 2, None, 1, true);
+        edge(c, 2, None, 1, false);
+        let pointer = c.taps[0].pointer;
+        c.attach_count(1.0, PointerEvent::Leave(pointer));
+        assert_eq!(edge(c, 3, None, 2, true), 2);
+        let pointer = c.taps[0].pointer;
+        c.attach_count(1.0, PointerEvent::Cancel(pointer));
+        assert_eq!(edge(c, 4, None, 3, true), 1);
+    }
+
+    #[test]
+    fn timeout_near_clock_limit_does_not_overflow() {
+        let c = &mut TapCounter::default();
+        edge(c, 2, None, u64::MAX - 500_000_000, true);
+        edge(c, 2, None, u64::MAX - 500_000_000, false);
+        assert_eq!(edge(c, 2, None, u64::MAX, true), 1);
     }
 }
