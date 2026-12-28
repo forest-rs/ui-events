@@ -1,0 +1,26 @@
+[package]
+name = "ui-events-winit-0-31"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "A library for bridging ui-events and winit 0.31 (via winit-core)"
+keywords = ["windowing", "input", "pointer"]
+categories = ["graphics", "gui"]
+repository.workspace = true
+# The locked smol_str 0.3.7 dependency requires Rust 1.89.
+rust-version = "1.89"
+publish = false
+
+[package.metadata.docs.rs]
+all-features = true
+# There are no platform specific docs.
+default-target = "x86_64-unknown-linux-gnu"
+targets = []
+
+[dependencies]
+dpi.workspace = true
+ui-events = { workspace = true, features = ["std"] }
+winit-core = "0.31.0-beta.5"
+
+[lints]
+workspace = true

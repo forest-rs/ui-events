@@ -166,6 +166,9 @@ jobs:
       - name: cargo rdme (ui-events-winit)
         run: cargo rdme --workspace-project=ui-events-winit --heading-base-level=0 --check
 
+      - name: cargo rdme (ui-events-winit-0-31)
+        run: cargo rdme --workspace-project=ui-events-winit-0-31 --heading-base-level=0 --check
+
       - name: cargo rdme (ui-events-x11)
         run: cargo rdme --workspace-project=ui-events-x11 --heading-base-level=0 --check
 
@@ -400,6 +403,16 @@ jobs:
         # binding to the system libxkbcommon that declares no MSRV, so it is
         # excluded here and not covered by this workspace's MSRV guarantee.
         run: cargo hack check ${{ env.RUST_MIN_VER_PKGS }} --locked --optional-deps --each-feature --ignore-unknown-features --exclude-features xkb --features std
+
+  check-msrv-winit-beta:
+    name: cargo check (winit 0.31 MSRV)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+      - run: cargo check --locked -p ui-events-winit-0-31 -p simple_winit_0_31 --all-targets
 
   check-msrv-no-std:
     name: cargo check (msrv)

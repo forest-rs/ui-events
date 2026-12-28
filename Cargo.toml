@@ -10,6 +10,7 @@ members = [
     "ui-events-web",
     "ui-events-windows",
     "ui-events-winit",
+    "ui-events-winit-0-31",
     "ui-events-x11",
     "ui-events-xkb",
     "ui-input-state",
@@ -21,6 +22,7 @@ members = [
     "examples/simple_web",
     "examples/simple_appkit",
     "examples/simple_text_appkit",
+    "examples/simple_winit_0_31",
 ]
 
 [workspace.package]
