@@ -29,6 +29,9 @@ This release has an [MSRV][] of 1.85.
 
 ### Fixed
 
+* Count only completed taps from matching pointer types and buttons. Clear held state on focus loss and saturate repeated clicks at 255.
+* Normalize calibrated touch force using the device maximum and stylus altitude. Use the documented mouse pressure fallback while a button is held.
+
 * Rejected preedit updates leave composition state unchanged. An empty commit clears active preedit once without inserting text.
 * Touch pointer states now preserve the reducer `scale_factor` instead of always reporting `1.0`.
 
