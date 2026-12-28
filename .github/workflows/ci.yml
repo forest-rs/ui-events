@@ -15,6 +15,7 @@ env:
   # This should be limited to packages that are intended for publishing.
   RUST_MIN_VER_PKGS: >-
     -p ui-events
+    -p ui-events-android
     -p ui-events-apple-common
     -p ui-events-appkit
     -p ui-events-uikit
@@ -31,6 +32,7 @@ env:
   # This should be limited to packages that are intended for publishing.
   RUST_NO_STD_PKGS: >-
     -p ui-events
+    -p ui-events-android
     -p ui-events-apple-common
     -p ui-events-appkit
     -p ui-events-uikit
@@ -139,6 +141,9 @@ jobs:
         # Ideally, we'd set heading-base-level=0 in the config file for cargo rdme, but that only
         # supports being placed at the top level, which we want to avoid cluttering.
         run: cargo rdme --workspace-project=ui-events --heading-base-level=0 --check
+
+      - name: cargo rdme (ui-events-android)
+        run: cargo rdme --workspace-project=ui-events-android --heading-base-level=0 --check
 
       - name: cargo rdme (ui-events-apple-common)
         run: cargo rdme --workspace-project=ui-events-apple-common --heading-base-level=0 --check

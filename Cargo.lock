@@ -1376,6 +1376,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ui-events-android"
+version = "0.3.0"
+dependencies = [
+ "ui-events",
+ "ui-text-input",
+]
+
+[[package]]
 name = "ui-events-appkit"
 version = "0.3.0"
 dependencies = [
