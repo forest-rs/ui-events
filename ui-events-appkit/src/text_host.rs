@@ -159,8 +159,8 @@ fn range_is_subset_of(range: TextTargetRange, proposed: TextTargetRange) -> Opti
         .then_some(())
 }
 
-pub(crate) const fn ns_not_found() -> usize {
-    usize::MAX
+pub(crate) fn ns_not_found() -> usize {
+    objc2_foundation::NSNotFound as usize
 }
 
 #[cfg(test)]
@@ -258,6 +258,14 @@ mod tests {
     }
 
     #[test]
+    fn absent_marked_range_uses_foundations_sentinel() {
+        assert_eq!(
+            super::not_found_range(),
+            NSRange::new(objc2_foundation::NSNotFound as usize, 0)
+        );
+    }
+
+    #[test]
     fn marked_and_directional_selected_ranges_are_exposed_in_utf16() {
         let host = StubHost;
         assert!(has_marked_text_from_host(&host));
@@ -311,7 +319,7 @@ mod tests {
             character_index_for_point_from_host(&host, NSPoint::new(100.0, 200.0), |_point| {
                 PhysicalPosition::new(120.0, 240.0)
             }),
-            usize::MAX
+            objc2_foundation::NSNotFound as usize
         );
     }
 }

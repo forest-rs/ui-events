@@ -549,7 +549,7 @@ pub fn composition_update_event_from_nsstring(text: &NSString) -> TextInputEvent
 /// composition update event.
 ///
 /// This is intended for `UITextInput::setMarkedText:selectedRange:`.
-/// `NSRange::location == usize::MAX` is treated as an absent selected range.
+/// Foundation’s `NSNotFound` and the legacy `usize::MAX` sentinel omit the selection.
 pub fn composition_update_event_from_nsstring_and_selected_range(
     text: &NSString,
     selected_range: NSRange,
@@ -569,7 +569,7 @@ pub const fn composition_end_event() -> TextInputEvent {
 }
 
 fn optional_location_length(range: NSRange) -> (Option<u32>, Option<u32>) {
-    if range.location == usize::MAX {
+    if range.location == objc2_foundation::NSNotFound as usize || range.location == usize::MAX {
         return (None, None);
     }
     let Some(location) = u32::try_from(range.location).ok() else {

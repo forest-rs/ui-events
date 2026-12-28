@@ -20,7 +20,7 @@ use ui_events::pointer::{
     PointerButtonEvent, PointerEvent, PointerGesture, PointerGestureEvent, PointerScrollEvent,
     PointerType, PointerUpdate,
 };
-use ui_events::text::{TextInputEvent, TextTargetRange};
+use ui_events::text::TextInputEvent;
 
 mod keycodes;
 use keycodes as vk;
@@ -472,15 +472,17 @@ pub fn insert_text_event_from_nsobject(text: &AnyObject) -> Option<TextInputEven
 
 /// Convert an AppKit `insertText:replacementRange:` payload into a
 /// [`TextInputEvent`].
+/// Only `NSNotFound` omits the target. An unrepresentable range rejects the edit.
 pub fn insert_text_event_from_nsobject_and_replacement_range(
     text: &AnyObject,
     replacement_range: NSRange,
 ) -> Option<TextInputEvent> {
     let text = text_from_nsobject(text)?;
-    let Some((location, length)) = location_length_from_nsrange(replacement_range) else {
+    if replacement_range.location == crate::text_host::ns_not_found() {
         return Some(ui_events_apple_common::text::text_insert_event(text));
-    };
-    ui_events_apple_common::text::text_insert_event_with_utf16_replacement(text, location, length)
+    }
+    let target = crate::text_host::nsrange_to_utf16_target_range(replacement_range)?;
+    Some(TextInputEvent::replace(text, target))
 }
 
 /// Convert an AppKit `setMarkedText:` payload into a composition update event.
@@ -502,8 +504,8 @@ pub fn composition_update_event_from_nsobject_and_ranges(
     replacement_range: NSRange,
 ) -> Option<TextInputEvent> {
     let text = text_from_nsobject(text)?;
-    let (selection_location, selection_length) = optional_location_length(selected_range);
-    let (replacement_location, replacement_length) = optional_location_length(replacement_range);
+    let (selection_location, selection_length) = optional_location_length(selected_range)?;
+    let (replacement_location, replacement_length) = optional_location_length(replacement_range)?;
     ui_events_apple_common::text::composition_update_event_with_utf16_ranges(
         text,
         selection_location,
@@ -537,23 +539,15 @@ fn text_from_nsobject(text: &AnyObject) -> Option<alloc::string::String> {
         .map(|text| text.string().to_string())
 }
 
-fn optional_location_length(range: NSRange) -> (Option<u32>, Option<u32>) {
-    location_length_from_nsrange(range).map_or((None, None), |(location, length)| {
-        (Some(location), Some(length))
-    })
-}
-
-fn location_length_from_nsrange(range: NSRange) -> Option<(u32, u32)> {
-    (range.location != ns_not_found()).then_some(())?;
+// Keep an absent range distinct from a malformed one. The common
+// helpers validate the sum and any offsets within the marked string.
+fn optional_location_length(range: NSRange) -> Option<(Option<u32>, Option<u32>)> {
+    if range.location == crate::text_host::ns_not_found() {
+        return Some((None, None));
+    }
     let location = u32::try_from(range.location).ok()?;
     let length = u32::try_from(range.length).ok()?;
-    let _range: TextTargetRange =
-        ui_events_apple_common::text::utf16_range_from_location_length(location, length)?;
-    Some((location, length))
-}
-
-fn ns_not_found() -> usize {
-    usize::MAX
+    Some((Some(location), Some(length)))
 }
 
 fn map_virtual_keycode_to_code_named_location(code: u16) -> (Code, Option<NamedKey>, Location) {
@@ -777,7 +771,7 @@ mod tests {
     use super::*;
     use core::cell::Cell;
     use ui_events::pointer::{PointerButton, PointerId, PointerType};
-    use ui_events::text::CompositionState;
+    use ui_events::text::{CompositionState, TextTargetRange};
 
     #[test]
     fn tablet_pen_mouse_events_keep_pen_identity() {
@@ -981,10 +975,33 @@ mod tests {
         assert_eq!(
             insert_text_event_from_nsobject_and_replacement_range(
                 &text,
-                NSRange::new(usize::MAX, 0)
+                NSRange::new(objc2_foundation::NSNotFound as usize, 0)
             ),
             Some(TextInputEvent::insert("abc"))
         );
+    }
+
+    #[test]
+    fn invalid_replacement_never_falls_back_to_an_untargeted_insert() {
+        let text = NSString::from_str("abc");
+        let overflow = NSRange::new(u32::MAX as usize, 1);
+        assert_eq!(
+            insert_text_event_from_nsobject_and_replacement_range(&text, overflow),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_marked_ranges_are_rejected() {
+        let text = NSString::from_str("abc");
+        let overflow = NSRange::new(u32::MAX as usize, 1);
+        let valid = NSRange::new(1, 0);
+        for (selected, replacement) in [(overflow, valid), (valid, overflow)] {
+            assert_eq!(
+                composition_update_event_from_nsobject_and_ranges(&text, selected, replacement),
+                None
+            );
+        }
     }
 
     #[test]
@@ -1007,7 +1024,7 @@ mod tests {
     #[test]
     fn nsnotfound_selected_range_is_dropped() {
         let text = NSString::from_str("ni");
-        let not_found = NSRange::new(usize::MAX, 0);
+        let not_found = NSRange::new(objc2_foundation::NSNotFound as usize, 0);
         assert_eq!(
             composition_update_event_from_nsobject_and_ranges(&text, not_found, not_found),
             Some(TextInputEvent::CompositionUpdate(CompositionState::new(

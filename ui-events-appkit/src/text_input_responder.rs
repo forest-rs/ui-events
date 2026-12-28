@@ -155,7 +155,7 @@ define_class!(
 
         #[unsafe(method(setMarkedText:selectedRange:))]
         unsafe fn set_marked_text_selected_range(&self, text: &AnyObject, selected_range: NSRange) {
-            let replacement_range = NSRange::new(usize::MAX, 0);
+            let replacement_range = crate::text_host::not_found_range();
             if let Some(event) = composition_update_event_from_nsobject_and_ranges(
                 text,
                 selected_range,
