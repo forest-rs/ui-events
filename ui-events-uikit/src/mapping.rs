@@ -11,6 +11,74 @@ pub use ui_events_apple_common::{
     pointer_state_from_raw, try_from_button_index,
 };
 
+/// Per-view tracking of primary UIKit contacts.
+///
+/// The first contact of each pointer type remains primary through its final
+/// event. A new primary is assigned only once all contacts of that type end.
+/// Use both pointer type and ID to distinguish simultaneous input streams.
+#[derive(Debug, Default)]
+pub struct UIKitPointerState {
+    touch: ContactKindState,
+    pen: ContactKindState,
+    mouse: ContactKindState,
+}
+
+#[derive(Debug, Default)]
+struct ContactKindState {
+    active: alloc::vec::Vec<u64>,
+    primary: Option<u64>,
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "tvos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContactPhase {
+    Start,
+    Update,
+    End,
+}
+
+impl UIKitPointerState {
+    /// Forget all active contacts, for example after responder detachment.
+    pub fn clear(&mut self) {
+        for kind in [&mut self.touch, &mut self.pen, &mut self.mouse] {
+            kind.active.clear();
+            kind.primary = None;
+        }
+    }
+
+    #[cfg(any(test, target_os = "ios", target_os = "tvos"))]
+    pub(crate) fn pointer_info(
+        &mut self,
+        pointer_type: PointerType,
+        token: u64,
+        phase: ContactPhase,
+    ) -> PointerInfo {
+        let kind = match pointer_type {
+            PointerType::Pen => &mut self.pen,
+            PointerType::Mouse => &mut self.mouse,
+            _ => &mut self.touch,
+        };
+        if phase == ContactPhase::Start && !kind.active.contains(&token) {
+            if kind.active.is_empty() {
+                kind.primary = Some(token);
+            }
+            kind.active.push(token);
+        }
+        let primary = kind.primary == Some(token);
+        if phase == ContactPhase::End {
+            kind.active.retain(|active| *active != token);
+            if primary {
+                kind.primary = None;
+            }
+        }
+        if primary {
+            pointer_info_primary_for_type(pointer_type)
+        } else {
+            pointer_info_from_platform_pointer_id(pointer_type, token)
+        }
+    }
+}
+
 #[cfg(feature = "std")]
 fn sine(angle: f64) -> f64 {
     angle.sin()
@@ -727,5 +795,83 @@ mod tests {
             contact_buttons_mask_for_uikit_pointer(PointerType::Touch, true, 0),
             0
         );
+    }
+
+    #[test]
+    fn primary_contact_is_not_promoted_mid_sequence() {
+        let mut state = UIKitPointerState::default();
+        let first = state.pointer_info(PointerType::Touch, 10, ContactPhase::Start);
+        let second = state.pointer_info(PointerType::Touch, 20, ContactPhase::Start);
+        assert!(first.is_primary_pointer());
+        assert!(!second.is_primary_pointer());
+
+        let first_end = state.pointer_info(PointerType::Touch, 10, ContactPhase::End);
+        let second_move = state.pointer_info(PointerType::Touch, 20, ContactPhase::Update);
+        assert!(first_end.is_primary_pointer());
+        assert!(!second_move.is_primary_pointer());
+
+        let _ = state.pointer_info(PointerType::Touch, 20, ContactPhase::End);
+        let next = state.pointer_info(PointerType::Touch, 30, ContactPhase::Start);
+        assert!(next.is_primary_pointer());
+    }
+
+    #[test]
+    fn detaching_clears_contact_identity_before_reuse() {
+        let mut state = UIKitPointerState::default();
+        state.pointer_info(PointerType::Touch, 10, ContactPhase::Start);
+        state.pointer_info(PointerType::Pen, 20, ContactPhase::Start);
+        state.clear();
+        for kind in [PointerType::Touch, PointerType::Pen] {
+            assert!(
+                state
+                    .pointer_info(kind, 30, ContactPhase::Start)
+                    .is_primary_pointer()
+            );
+        }
+    }
+
+    #[test]
+    fn primary_contacts_are_independent_by_pointer_type() {
+        let mut state = UIKitPointerState::default();
+        assert!(
+            state
+                .pointer_info(PointerType::Touch, 10, ContactPhase::Start)
+                .is_primary_pointer()
+        );
+        assert!(
+            state
+                .pointer_info(PointerType::Pen, 20, ContactPhase::Start)
+                .is_primary_pointer()
+        );
+    }
+
+    #[test]
+    fn cancelling_touch_preserves_pen_identity_and_allows_token_reuse() {
+        use ContactPhase::{End, Start, Update};
+        let mut state = UIKitPointerState::default();
+        let pen = state.pointer_info(PointerType::Pen, 1, Start);
+        let finger = state.pointer_info(PointerType::Touch, 2, Start);
+        assert_ne!(pen, finger);
+        assert_eq!(state.pointer_info(PointerType::Touch, 2, End), finger);
+        assert_eq!(state.pointer_info(PointerType::Pen, 1, Update), pen);
+        assert_eq!(state.pointer_info(PointerType::Touch, 2, Start), finger);
+        assert_eq!(state.pointer_info(PointerType::Pen, 1, End), pen);
+    }
+
+    #[test]
+    fn duplicate_start_and_late_end_do_not_displace_another_contact() {
+        use ContactPhase::{End, Start, Update};
+        let mut state = UIKitPointerState::default();
+        let primary = state.pointer_info(PointerType::Touch, 1, Start);
+        assert_eq!(state.pointer_info(PointerType::Touch, 1, Start), primary);
+        state.pointer_info(PointerType::Touch, 1, End);
+        let next = state.pointer_info(PointerType::Touch, 2, Start);
+        assert!(next.is_primary_pointer());
+        assert!(
+            !state
+                .pointer_info(PointerType::Touch, 1, End)
+                .is_primary_pointer()
+        );
+        assert_eq!(state.pointer_info(PointerType::Touch, 2, Update), next);
     }
 }

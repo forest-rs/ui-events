@@ -7,6 +7,7 @@
 // cfg is handled at the module declaration in lib.rs
 
 use alloc::string::ToString;
+use alloc::vec::Vec;
 #[cfg(feature = "gestures")]
 use objc2_core_foundation::CGPoint;
 use objc2_foundation::{NSArray, NSRange, NSString};
@@ -19,6 +20,7 @@ use objc2_ui_kit::{
 use objc2_ui_kit::{UIKey, UIPress, UIPressPhase, UIPressType};
 
 use crate::mapping as map;
+use crate::mapping::UIKitPointerState;
 #[cfg(feature = "gestures")]
 use ui_events::ScrollDelta;
 use ui_events::keyboard::Modifiers;
@@ -32,6 +34,7 @@ use ui_events::text::TextInputEvent;
 fn pointer_type_from_touch(touch: &UITouch) -> PointerType {
     match touch.r#type() {
         UITouchType::Pencil => PointerType::Pen,
+        UITouchType::IndirectPointer => PointerType::Mouse,
         _ => PointerType::Touch,
     }
 }
@@ -41,6 +44,7 @@ fn pointer_state_from_touch(
     scale_factor: f64,
     pointer_type: PointerType,
     event_buttons_mask: u64,
+    event_modifier_bits: u64,
 ) -> PointerState {
     let loc = touch.preciseLocationInView(None);
     let ts = touch.timestamp();
@@ -74,7 +78,7 @@ fn pointer_state_from_touch(
         matches!(pointer_type, PointerType::Pen),
     );
 
-    let state = map::pointer_state_from_raw(
+    let mut state = map::pointer_state_from_raw(
         loc.x,
         loc.y,
         scale_factor,
@@ -91,6 +95,7 @@ fn pointer_state_from_touch(
         ts,
         tap_count,
     );
+    state.modifiers = map::modifiers_from_uikit_modifier_bits(event_modifier_bits);
 
     #[allow(
         clippy::cast_possible_truncation,
@@ -115,16 +120,35 @@ fn event_buttons_mask(event: Option<&UIEvent>) -> u64 {
         .unwrap_or_default()
 }
 
-fn pointer_info_from_touch(touch: &UITouch) -> PointerInfo {
-    let pointer_token = u64::try_from(touch as *const UITouch as usize)
-        .expect("object pointers always fit into u64");
-    map::pointer_info_from_platform_pointer_id(pointer_type_from_touch(touch), pointer_token)
+fn event_modifier_bits(event: Option<&UIEvent>) -> u64 {
+    event
+        .and_then(|event| u64::try_from(event.modifierFlags().bits()).ok())
+        .unwrap_or_default()
+}
+
+impl UIKitPointerState {
+    /// Translate one touch, retaining its identity across callbacks.
+    ///
+    /// Pass the original event when available to preserve modifier keys,
+    /// buttons, coalesced samples and predictions. Use one tracker per view
+    /// and call [`Self::clear`] if the view may have missed cancellations.
+    pub fn event_from_touch(
+        &mut self,
+        touch: &UITouch,
+        event: Option<&UIEvent>,
+        scale_factor: f64,
+    ) -> Option<PointerEvent> {
+        pointer_event_from_touch_impl(touch, event, scale_factor, Some(self))
+    }
 }
 
 /// Convert a `UITouch` + `UIEvent` into a `PointerEvent`.
 ///
-/// This is the preferred entry point when handling `touchesBegan/Moved/Ended/Cancelled`,
-/// since `UIEvent` is where UIKit exposes coalesced and predicted touch samples.
+/// This stateless helper uses the UIKit contact token for identity. Use
+/// [`UIKitPointerState::event_from_touch`] to track primary contacts.
+///
+/// The original event supplies coalesced and predicted touch samples.
+///
 ///
 /// Positions come from `UITouch::preciseLocationInView(None)`, so they use
 /// UIKit's coordinate conventions for the touch's window. This helper only
@@ -141,70 +165,7 @@ pub fn pointer_event_from_touch_and_event(
     event: &UIEvent,
     scale_factor: f64,
 ) -> Option<PointerEvent> {
-    let phase = touch.phase();
-    let pointer_type = pointer_type_from_touch(touch);
-    let pointer = pointer_info_from_touch(touch);
-    let event_buttons_mask = event_buttons_mask(Some(event));
-
-    // `coalescedTouchesForTouch:` is most useful for move-like phases where we can fill
-    // `PointerUpdate.coalesced`; for other phases we just return the single-sample event.
-    if !matches!(phase, UITouchPhase::Moved | UITouchPhase::Stationary) {
-        return pointer_event_from_touch_impl(touch, scale_factor, event_buttons_mask);
-    }
-
-    let mut predicted = alloc::vec![];
-    if let Some(arr) = event.predictedTouchesForTouch(touch) {
-        predicted =
-            pointer_states_from_nsarray(&arr, scale_factor, pointer_type, event_buttons_mask);
-    }
-
-    let Some(arr) = event.coalescedTouchesForTouch(touch) else {
-        return Some(PointerEvent::Move(PointerUpdate {
-            pointer,
-            current: pointer_state_from_touch(
-                touch,
-                scale_factor,
-                pointer_type,
-                event_buttons_mask,
-            ),
-            coalesced: alloc::vec![],
-            predicted,
-        }));
-    };
-
-    let mut samples =
-        pointer_states_from_nsarray(&arr, scale_factor, pointer_type, event_buttons_mask);
-    let current = samples.pop().unwrap_or_else(|| {
-        pointer_state_from_touch(touch, scale_factor, pointer_type, event_buttons_mask)
-    });
-
-    Some(PointerEvent::Move(PointerUpdate {
-        pointer,
-        current,
-        coalesced: samples,
-        predicted,
-    }))
-}
-
-fn pointer_states_from_nsarray(
-    arr: &NSArray<UITouch>,
-    scale_factor: f64,
-    pointer_type: PointerType,
-    event_buttons_mask: u64,
-) -> alloc::vec::Vec<PointerState> {
-    let mut out = alloc::vec![];
-    let n = arr.count();
-    out.reserve(n);
-    for i in 0..n {
-        let sample = arr.objectAtIndex(i);
-        out.push(pointer_state_from_touch(
-            &sample,
-            scale_factor,
-            pointer_type,
-            event_buttons_mask,
-        ));
-    }
-    out
+    pointer_event_from_touch_impl(touch, Some(event), scale_factor, None)
 }
 
 /// Convert a `UITouch` into a `PointerEvent`.
@@ -219,86 +180,91 @@ fn pointer_states_from_nsarray(
 /// Pencil hover is also handled here when UIKit reports `RegionEntered`, `RegionMoved`,
 /// and `RegionExited` touch phases.
 pub fn pointer_event_from_touch(touch: &UITouch, scale_factor: f64) -> Option<PointerEvent> {
-    pointer_event_from_touch_impl(touch, scale_factor, 0)
+    pointer_event_from_touch_impl(touch, None, scale_factor, None)
 }
 
 fn pointer_event_from_touch_impl(
     touch: &UITouch,
+    event: Option<&UIEvent>,
     scale_factor: f64,
-    event_buttons_mask: u64,
+    tracker: Option<&mut UIKitPointerState>,
 ) -> Option<PointerEvent> {
     let phase = touch.phase();
     let pointer_type = pointer_type_from_touch(touch);
-    let pointer = pointer_info_from_touch(touch);
-    let state = pointer_state_from_touch(touch, scale_factor, pointer_type, event_buttons_mask);
+    // Ignore unsupported phases before changing the set of active contacts.
+    let transition = match phase {
+        UITouchPhase::Began => map::ContactPhase::Start,
+        UITouchPhase::Moved | UITouchPhase::Stationary => map::ContactPhase::Update,
+        UITouchPhase::Ended | UITouchPhase::Cancelled => map::ContactPhase::End,
+        UITouchPhase::RegionEntered if pointer_type == PointerType::Pen => map::ContactPhase::Start,
+        UITouchPhase::RegionMoved if pointer_type == PointerType::Pen => map::ContactPhase::Update,
+        UITouchPhase::RegionExited if pointer_type == PointerType::Pen => map::ContactPhase::End,
+        _ => return None,
+    };
+    let token = u64::try_from(touch as *const UITouch as usize)
+        .expect("object pointers always fit into u64");
+    let pointer = match tracker {
+        Some(tracker) => tracker.pointer_info(pointer_type, token, transition),
+        None => map::pointer_info_from_platform_pointer_id(pointer_type, token),
+    };
+    let buttons = event_buttons_mask(event);
+    let modifiers = event_modifier_bits(event);
+    let state = |sample: &UITouch| {
+        pointer_state_from_touch(sample, scale_factor, pointer_type, buttons, modifiers)
+    };
     let button = map::contact_button_for_uikit_pointer(pointer_type);
-
     Some(match phase {
         UITouchPhase::Began => PointerEvent::Down(ui_events::pointer::PointerButtonEvent {
             button,
             pointer,
-            state,
-        }),
-        UITouchPhase::Moved | UITouchPhase::Stationary => PointerEvent::Move(PointerUpdate {
-            pointer,
-            current: state,
-            coalesced: alloc::vec![],
-            predicted: alloc::vec![],
+            state: state(touch),
         }),
         UITouchPhase::Ended => PointerEvent::Up(ui_events::pointer::PointerButtonEvent {
             button,
             pointer,
-            state,
+            state: state(touch),
         }),
-        UITouchPhase::RegionEntered if matches!(pointer_type, PointerType::Pen) => {
-            PointerEvent::Enter(pointer)
-        }
-        UITouchPhase::RegionMoved if matches!(pointer_type, PointerType::Pen) => {
-            PointerEvent::Move(PointerUpdate {
-                pointer,
-                current: state,
-                coalesced: alloc::vec![],
-                predicted: alloc::vec![],
-            })
-        }
-        UITouchPhase::RegionExited if matches!(pointer_type, PointerType::Pen) => {
-            PointerEvent::Leave(pointer)
-        }
+        UITouchPhase::RegionEntered => PointerEvent::Enter(pointer),
+        UITouchPhase::RegionExited => PointerEvent::Leave(pointer),
         UITouchPhase::Cancelled => PointerEvent::Cancel(pointer),
+        UITouchPhase::Moved | UITouchPhase::Stationary | UITouchPhase::RegionMoved => {
+            let mut coalesced = Vec::new();
+            let mut predicted = Vec::new();
+            if let Some(event) = event.filter(|_| phase != UITouchPhase::RegionMoved) {
+                let samples =
+                    |arr: &NSArray<UITouch>| arr.iter().map(|sample| state(&sample)).collect();
+                if let Some(arr) = event.coalescedTouchesForTouch(touch) {
+                    coalesced = samples(&arr);
+                }
+                if let Some(arr) = event.predictedTouchesForTouch(touch) {
+                    predicted = samples(&arr);
+                }
+            }
+            PointerEvent::Move(touch_update(pointer, coalesced, predicted, || state(touch)))
+        }
         _ => return None,
     })
 }
 
-/// Convert a `UIPinchGestureRecognizer` into a `PointerEvent::Gesture`.
-///
-/// This is a lightweight convenience helper intended to be called from a
-/// `UIPinchGestureRecognizer` callback.
-///
-/// Notes:
-/// - Returns `None` unless the recognizer is in `Began` or `Changed` state.
-/// - `previous_scale` must be the previous cumulative `gesture.scale()` value,
-///   or `1.0` for the first update in a gesture.
-/// - UIKit reports `scale` as a cumulative multiplicative factor; this helper
-///   differences it against `previous_scale` so the returned
-///   [`PointerGesture::Pinch`] satisfies the `ui-events` per-update delta
-///   contract.
-/// - The returned [`PointerState::time`] is 0, since gesture recognizers do not expose a timestamp.
-#[cfg(feature = "gestures")]
-pub fn pointer_gesture_from_uipinch(
-    gesture: &UIPinchGestureRecognizer,
-    scale_factor: f64,
-    previous_scale: f64,
-) -> Option<PointerEvent> {
-    let gr_state: UIGestureRecognizerState = gesture.state();
-    if !(gr_state == UIGestureRecognizerState::Began
-        || gr_state == UIGestureRecognizerState::Changed)
-    {
-        return None;
+fn touch_update(
+    pointer: PointerInfo,
+    mut coalesced: Vec<PointerState>,
+    predicted: Vec<PointerState>,
+    fallback: impl FnOnce() -> PointerState,
+) -> PointerUpdate {
+    // UIKit includes the current sample at the end of the coalesced array.
+    let current = coalesced.pop().unwrap_or_else(fallback);
+    PointerUpdate {
+        pointer,
+        current,
+        coalesced,
+        predicted,
     }
-    let loc = gesture.locationInView(None);
-    let scale = gesture.scale();
-    let pinch = map::pinch_delta_from_cumulative_scale(previous_scale, scale)?;
-    let state = map::pointer_state_from_raw(
+}
+
+#[cfg(feature = "gestures")]
+fn gesture_state(loc: CGPoint, scale_factor: f64, time_ns: u64) -> PointerState {
+    let mut state = map::pointer_state_from_raw(
         loc.x,
         loc.y,
         scale_factor,
@@ -314,6 +280,42 @@ pub fn pointer_gesture_from_uipinch(
         0.0,
         0,
     );
+    state.time = time_ns;
+    state
+}
+
+/// Convert a `UIPinchGestureRecognizer` into a `PointerEvent::Gesture`.
+///
+/// This is a lightweight convenience helper intended to be called from a
+/// `UIPinchGestureRecognizer` callback.
+///
+/// Notes:
+/// - Returns `None` unless the recognizer is in `Began` or `Changed` state.
+/// - `previous_scale` must be the previous cumulative `gesture.scale()` value,
+///   or `1.0` for the first update in a gesture.
+/// - UIKit reports `scale` as a cumulative multiplicative factor; this helper
+///   differences it against `previous_scale` so the returned
+///   [`PointerGesture::Pinch`] satisfies the `ui-events` per-update delta
+///   contract.
+/// - `time_ns` is written directly to [`PointerState::time`], allowing the host
+///   to keep gesture events in its input clock domain.
+#[cfg(feature = "gestures")]
+pub fn pointer_gesture_from_uipinch(
+    gesture: &UIPinchGestureRecognizer,
+    scale_factor: f64,
+    previous_scale: f64,
+    time_ns: u64,
+) -> Option<PointerEvent> {
+    let gr_state: UIGestureRecognizerState = gesture.state();
+    if !(gr_state == UIGestureRecognizerState::Began
+        || gr_state == UIGestureRecognizerState::Changed)
+    {
+        return None;
+    }
+    let loc = gesture.locationInView(None);
+    let scale = gesture.scale();
+    let pinch = map::pinch_delta_from_cumulative_scale(previous_scale, scale)?;
+    let state = gesture_state(loc, scale_factor, time_ns);
     Some(PointerEvent::Gesture(PointerGestureEvent {
         pointer: map::pointer_info_primary_for_type(PointerType::Touch),
         gesture: PointerGesture::Pinch(pinch),
@@ -334,12 +336,14 @@ pub fn pointer_gesture_from_uipinch(
 ///   differences it against `previous_rotation_ccw` and flips the sign so the
 ///   returned [`PointerGesture::Rotate`] satisfies the `ui-events`
 ///   clockwise-per-update delta contract.
-/// - The returned [`PointerState::time`] is 0, since gesture recognizers do not expose a timestamp.
+/// - `time_ns` is written directly to [`PointerState::time`], allowing the host
+///   to keep gesture events in its input clock domain.
 #[cfg(feature = "gestures")]
 pub fn pointer_gesture_from_uirotation(
     gesture: &UIRotationGestureRecognizer,
     scale_factor: f64,
     previous_rotation_ccw: f64,
+    time_ns: u64,
 ) -> Option<PointerEvent> {
     let gr_state: UIGestureRecognizerState = gesture.state();
     if !(gr_state == UIGestureRecognizerState::Began
@@ -351,22 +355,7 @@ pub fn pointer_gesture_from_uirotation(
     let rotation_ccw = gesture.rotation();
     let rotation_cw =
         map::rotation_delta_from_cumulative_rotation(previous_rotation_ccw, rotation_ccw)?;
-    let state = map::pointer_state_from_raw(
-        loc.x,
-        loc.y,
-        scale_factor,
-        0,
-        false,
-        false,
-        false,
-        false,
-        None,
-        None,
-        None,
-        None,
-        0.0,
-        0,
-    );
+    let state = gesture_state(loc, scale_factor, time_ns);
     Some(PointerEvent::Gesture(PointerGestureEvent {
         pointer: map::pointer_info_primary_for_type(PointerType::Touch),
         gesture: PointerGesture::Rotate(rotation_cw),
@@ -418,23 +407,7 @@ pub fn pointer_scroll_from_uipan(
         scale_factor,
     )?;
     let loc = gesture.locationInView(None);
-    let mut state = map::pointer_state_from_raw(
-        loc.x,
-        loc.y,
-        scale_factor,
-        0,
-        false,
-        false,
-        false,
-        false,
-        None,
-        None,
-        None,
-        None,
-        0.0,
-        0,
-    );
-    state.time = time_ns;
+    let state = gesture_state(loc, scale_factor, time_ns);
 
     Some((
         PointerEvent::Scroll(PointerScrollEvent {
@@ -572,6 +545,36 @@ pub const fn composition_end_event() -> TextInputEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_real_sample_is_current_and_predictions_stay_separate() {
+        let pointer = map::pointer_info_primary_for_type(PointerType::Pen);
+        let sample = |time| PointerState {
+            time,
+            ..PointerState::default()
+        };
+        let update = touch_update(
+            pointer,
+            alloc::vec![sample(1), sample(2)],
+            alloc::vec![sample(3)],
+            || panic!(),
+        );
+        assert_eq!(update.coalesced, [sample(1)]);
+        assert_eq!(update.current, sample(2));
+        assert_eq!(update.predicted, [sample(3)]);
+
+        let single = touch_update(pointer, Vec::new(), alloc::vec![sample(4)], || sample(3));
+        assert!(single.coalesced.is_empty());
+        assert_eq!(single.current, sample(3));
+        assert_eq!(single.predicted, [sample(4)]);
+    }
+
+    #[test]
+    #[cfg(feature = "gestures")]
+    fn gestures_preserve_the_host_clock_without_rounding() {
+        let state = gesture_state(CGPoint::new(1.0, 2.0), 2.0, (1 << 54) + 1);
+        assert_eq!(state.time, (1 << 54) + 1);
+    }
 
     #[test]
     fn only_foundation_not_found_omits_the_selection() {
