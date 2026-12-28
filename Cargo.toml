@@ -16,6 +16,7 @@ members = [
     "ui-theme",
     "examples/simple",
     "examples/input_tracker",
+    "examples/text_editor",
     "examples/simple_web",
     "examples/simple_appkit",
     "examples/simple_text_appkit",

@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+example-text-editor = { path = "../text_editor" }
 anyhow = "1.0.98"
 ui-events.workspace = true
 ui-events-apple-common.workspace = true

@@ -11,6 +11,7 @@ mod appkit_example {
     use std::ops::Range;
 
     use dpi::{PhysicalPosition, PhysicalSize};
+    use example_text_editor::Editor;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
     use objc2_app_kit::{
@@ -20,248 +21,17 @@ mod appkit_example {
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     use ui_events::edit::EditCommandEvent;
     use ui_events::keyboard::KeyboardEvent;
-    use ui_events::text::{
-        CompositionState, TextInputEvent, TextRange, TextRangeEncoding, TextTargetRange,
-    };
+    use ui_events::text::{TextInputEvent, TextRange, TextRangeEncoding, TextTargetRange};
     use ui_events_appkit::{AppKitTextInputResponderHost, EventDisposition};
     use ui_text_input::{
-        CompositionSnapshot, TextGeometryProvider, TextHitTestProvider, TextInputHost,
-        TextInputRect, TextInputSnapshot, TextRangeConverter, TextRangeProvider, TextRangeRect,
-        TextRangeSlice, TextSelection, next_utf8_boundary, previous_utf8_boundary,
+        TextGeometryProvider, TextHitTestProvider, TextInputHost, TextInputRect, TextInputSnapshot,
+        TextRangeConverter, TextRangeProvider, TextRangeRect, TextRangeSlice,
         utf8_offset_in_encoding, utf8_range_to_target_range,
     };
 
     const TEXT_X: f64 = 24.0;
     const TEXT_Y: f64 = 92.0;
     const LINE_HEIGHT: f64 = 24.0;
-
-    #[derive(Debug)]
-    struct Editor {
-        text: String,
-        anchor: usize,
-        active: usize,
-        composition: Option<Range<usize>>,
-        revision: u64,
-    }
-
-    impl Default for Editor {
-        fn default() -> Self {
-            let text = String::from("Try Japanese, Chinese, Korean, emoji, or dead keys: ");
-            let caret = text.len();
-            Self {
-                text,
-                anchor: caret,
-                active: caret,
-                composition: None,
-                revision: 0,
-            }
-        }
-    }
-
-    impl Editor {
-        fn selection_range(&self) -> Range<usize> {
-            self.anchor.min(self.active)..self.anchor.max(self.active)
-        }
-
-        fn replace(&mut self, range: Range<usize>, replacement: &str) {
-            let start = range.start;
-            self.text.replace_range(range, replacement);
-            let end = start + replacement.len();
-            self.anchor = end;
-            self.active = end;
-            self.revision = self.revision.wrapping_add(1);
-        }
-
-        fn range_in_text(&self, range: TextTargetRange) -> Option<Range<usize>> {
-            range.to_range_in(&self.text)
-        }
-
-        fn apply_text_event(&mut self, event: TextInputEvent) {
-            match event {
-                TextInputEvent::Insert(insert) => {
-                    let explicit = insert
-                        .replacement_range
-                        .and_then(|range| self.range_in_text(range));
-                    let range = explicit
-                        .or_else(|| self.composition.take())
-                        .unwrap_or_else(|| self.selection_range());
-                    self.replace(range, &insert.text);
-                    self.composition = None;
-                }
-                TextInputEvent::CompositionUpdate(composition) => {
-                    self.apply_composition(composition);
-                }
-                TextInputEvent::CompositionEnd => {
-                    self.composition = None;
-                    self.revision = self.revision.wrapping_add(1);
-                }
-                TextInputEvent::DeleteBackward => {
-                    self.delete_backward();
-                }
-                TextInputEvent::DeleteForward => {
-                    self.delete_forward();
-                }
-                _ => {}
-            }
-        }
-
-        fn apply_composition(&mut self, composition: CompositionState) {
-            let explicit = composition
-                .replacement_range
-                .and_then(|range| self.range_in_text(range));
-            let range = explicit
-                .or_else(|| self.composition.take())
-                .unwrap_or_else(|| self.selection_range());
-            let start = range.start;
-            self.replace(range, &composition.text);
-            let end = start + composition.text.len();
-            self.composition = Some(start..end);
-            if let Some(selection) = composition.selection {
-                self.anchor = start + selection.start as usize;
-                self.active = start + selection.end as usize;
-            }
-        }
-
-        fn apply_edit_command(&mut self, command: EditCommandEvent) -> bool {
-            match command {
-                EditCommandEvent::DeleteBackward
-                | EditCommandEvent::DeleteBackwardByDecomposingPreviousCharacter => {
-                    self.delete_backward();
-                }
-                EditCommandEvent::DeleteForward => self.delete_forward(),
-                EditCommandEvent::MoveBackward | EditCommandEvent::MoveLeft => {
-                    self.move_backward(false);
-                }
-                EditCommandEvent::MoveForward | EditCommandEvent::MoveRight => {
-                    self.move_forward(false);
-                }
-                EditCommandEvent::MoveBackwardAndModifySelection
-                | EditCommandEvent::MoveLeftAndModifySelection => self.move_backward(true),
-                EditCommandEvent::MoveForwardAndModifySelection
-                | EditCommandEvent::MoveRightAndModifySelection => self.move_forward(true),
-                EditCommandEvent::MoveToBeginningOfLine
-                | EditCommandEvent::MoveToBeginningOfDocument => self.set_caret(0),
-                EditCommandEvent::MoveToEndOfLine | EditCommandEvent::MoveToEndOfDocument => {
-                    self.set_caret(self.text.len());
-                }
-                EditCommandEvent::MoveToBeginningOfLineAndModifySelection
-                | EditCommandEvent::MoveToBeginningOfDocumentAndModifySelection => {
-                    self.active = 0;
-                    self.finish_navigation();
-                }
-                EditCommandEvent::MoveToEndOfLineAndModifySelection
-                | EditCommandEvent::MoveToEndOfDocumentAndModifySelection => {
-                    self.active = self.text.len();
-                    self.finish_navigation();
-                }
-                EditCommandEvent::SelectAll => {
-                    self.anchor = 0;
-                    self.active = self.text.len();
-                    self.finish_navigation();
-                }
-                EditCommandEvent::InsertNewline
-                | EditCommandEvent::InsertLineBreak
-                | EditCommandEvent::InsertParagraphSeparator => self.insert_literal("\n"),
-                EditCommandEvent::InsertTab => self.insert_literal("\t"),
-                EditCommandEvent::InsertBacktab => self.insert_literal("    "),
-                EditCommandEvent::InsertDoubleQuoteIgnoringSubstitution => {
-                    self.insert_literal("\"");
-                }
-                EditCommandEvent::InsertSingleQuoteIgnoringSubstitution => {
-                    self.insert_literal("'");
-                }
-                EditCommandEvent::CancelOperation if self.composition.is_some() => {
-                    self.composition = None;
-                    self.revision = self.revision.wrapping_add(1);
-                }
-                _ => return false,
-            }
-            true
-        }
-
-        fn insert_literal(&mut self, text: &str) {
-            let range = self
-                .composition
-                .take()
-                .unwrap_or_else(|| self.selection_range());
-            self.replace(range, text);
-        }
-
-        fn delete_backward(&mut self) {
-            let selection = self.selection_range();
-            let range = if selection.is_empty() {
-                let Some(start) = previous_utf8_boundary(
-                    &self.text,
-                    u32::try_from(selection.start).unwrap_or(u32::MAX),
-                ) else {
-                    return;
-                };
-                start as usize..selection.end
-            } else {
-                selection
-            };
-            self.replace(range, "");
-            self.composition = None;
-        }
-
-        fn delete_forward(&mut self) {
-            let selection = self.selection_range();
-            let range = if selection.is_empty() {
-                let Some(end) = next_utf8_boundary(
-                    &self.text,
-                    u32::try_from(selection.end).unwrap_or(u32::MAX),
-                ) else {
-                    return;
-                };
-                selection.start..end as usize
-            } else {
-                selection
-            };
-            self.replace(range, "");
-            self.composition = None;
-        }
-
-        fn move_backward(&mut self, extend: bool) {
-            let selection = self.selection_range();
-            let next = if !extend && !selection.is_empty() {
-                selection.start
-            } else {
-                previous_utf8_boundary(&self.text, u32::try_from(self.active).unwrap_or(u32::MAX))
-                    .map_or(self.active, |offset| offset as usize)
-            };
-            self.active = next;
-            if !extend {
-                self.anchor = next;
-            }
-            self.finish_navigation();
-        }
-
-        fn move_forward(&mut self, extend: bool) {
-            let selection = self.selection_range();
-            let next = if !extend && !selection.is_empty() {
-                selection.end
-            } else {
-                next_utf8_boundary(&self.text, u32::try_from(self.active).unwrap_or(u32::MAX))
-                    .map_or(self.active, |offset| offset as usize)
-            };
-            self.active = next;
-            if !extend {
-                self.anchor = next;
-            }
-            self.finish_navigation();
-        }
-
-        fn set_caret(&mut self, offset: usize) {
-            self.anchor = offset;
-            self.active = offset;
-            self.finish_navigation();
-        }
-
-        fn finish_navigation(&mut self) {
-            self.composition = None;
-            self.revision = self.revision.wrapping_add(1);
-        }
-    }
 
     #[derive(Debug, Default)]
     struct TextViewState {
@@ -294,20 +64,20 @@ mod appkit_example {
                 }
 
                 let editor = self.ivars().editor.borrow();
-                let text = NSString::from_str(&editor.text);
+                let text = NSString::from_str(editor.text());
                 // SAFETY: AppKit's drawing context is active during `drawRect:`.
                 unsafe {
                     text.drawAtPoint_withAttributes(NSPoint::new(TEXT_X, TEXT_Y), None);
                 }
 
-                let status = match &editor.composition {
+                let status = match &editor.composition() {
                     Some(range) => format!(
                         "marked UTF-8 range {}..{} · selection {}→{} · revision {}",
-                        range.start, range.end, editor.anchor, editor.active, editor.revision
+                        range.start, range.end, editor.anchor(), editor.active(), editor.revision()
                     ),
                     None => format!(
                         "no marked text · selection {}→{} · revision {}",
-                        editor.anchor, editor.active, editor.revision
+                        editor.anchor(), editor.active(), editor.revision()
                     ),
                 };
                 let status = NSString::from_str(&status);
@@ -316,11 +86,11 @@ mod appkit_example {
                     status.drawAtPoint_withAttributes(NSPoint::new(24.0, 170.0), None);
                 }
 
-                let caret = logical_caret_rect(&editor, editor.active);
+                let caret = logical_caret_rect(&editor, editor.active());
                 NSColor::keyboardFocusIndicatorColor().setFill();
                 NSBezierPath::fillRect(caret);
 
-                if let Some(composition) = &editor.composition {
+                if let Some(composition) = &editor.composition() {
                     let marked = logical_range_rect(&editor, composition.clone());
                     let underline = NSRect::new(
                         NSPoint::new(marked.origin.x, marked.origin.y + LINE_HEIGHT - 3.0),
@@ -338,36 +108,17 @@ mod appkit_example {
 
     impl TextInputHost for TextHost {
         fn text_input_snapshot(&self) -> TextInputSnapshot {
-            let editor = self.view.ivars().editor.borrow();
-            let mut snapshot = TextInputSnapshot::new()
-                .with_revision(editor.revision)
-                .with_document_range(TextTargetRange::utf8_bytes(
-                    0,
-                    u32::try_from(editor.text.len()).unwrap_or(u32::MAX),
-                ))
-                .with_selection(TextSelection::utf8_bytes(
-                    u32::try_from(editor.anchor).unwrap_or(u32::MAX),
-                    u32::try_from(editor.active).unwrap_or(u32::MAX),
-                ));
-            if let Some(range) = &editor.composition {
-                let target = TextTargetRange::utf8_bytes(
-                    u32::try_from(range.start).unwrap_or(u32::MAX),
-                    u32::try_from(range.end).unwrap_or(u32::MAX),
-                );
-                let composition = CompositionSnapshot::new(target)
-                    .try_with_text(&editor.text[range.clone()])
-                    .expect("the editor keeps composition ranges valid");
-                snapshot = snapshot.with_composition(composition);
-            }
-            snapshot
+            self.view.ivars().editor.borrow().text_input_snapshot()
         }
     }
 
     impl TextRangeProvider for TextHost {
         fn text_for_range(&self, proposed_range: TextTargetRange) -> Option<TextRangeSlice> {
-            let editor = self.view.ivars().editor.borrow();
-            let range = proposed_range.to_range_in(&editor.text)?;
-            TextRangeSlice::new(&editor.text[range], proposed_range)
+            self.view
+                .ivars()
+                .editor
+                .borrow()
+                .text_for_range(proposed_range)
         }
     }
 
@@ -377,32 +128,34 @@ mod appkit_example {
             range: TextTargetRange,
             encoding: TextRangeEncoding,
         ) -> Option<TextTargetRange> {
-            let editor = self.view.ivars().editor.borrow();
-            let utf8 = range.to_utf8_range_in(&editor.text)?;
-            utf8_range_to_target_range(&editor.text, utf8, encoding)
+            self.view
+                .ivars()
+                .editor
+                .borrow()
+                .convert_range(range, encoding)
         }
     }
 
     impl TextGeometryProvider for TextHost {
         fn caret_rect(&self) -> Option<TextInputRect> {
             let editor = self.view.ivars().editor.borrow();
-            let rect = logical_caret_rect(&editor, editor.active);
+            let rect = logical_caret_rect(&editor, editor.active());
             Some(logical_rect_to_text_rect(&self.view, rect))
         }
 
         fn first_rect_for_range(&self, range: TextTargetRange) -> Option<TextRangeRect> {
             let editor = self.view.ivars().editor.borrow();
-            let utf8 = range.to_utf8_range_in(&editor.text)?;
+            let utf8 = range.to_utf8_range_in(editor.text())?;
             let start = utf8.start as usize;
             let requested_end = utf8.end as usize;
-            let first_line_end = editor.text[start..requested_end]
+            let first_line_end = editor.text()[start..requested_end]
                 .find('\n')
                 .map_or(requested_end, |offset| start + offset);
             let actual_utf8 = TextRange::new(
                 u32::try_from(start).ok()?,
                 u32::try_from(first_line_end).ok()?,
             );
-            let actual = utf8_range_to_target_range(&editor.text, actual_utf8, range.encoding)?;
+            let actual = utf8_range_to_target_range(editor.text(), actual_utf8, range.encoding)?;
             let rect = logical_range_rect(&editor, start..first_line_end);
             Some(TextRangeRect::new(
                 actual,
@@ -429,7 +182,7 @@ mod appkit_example {
                 reason = "finite nonnegative points are intentionally quantized to text cells"
             )]
             let line_index = (y / LINE_HEIGHT).floor() as usize;
-            let line = editor.text.split('\n').nth(line_index)?;
+            let line = editor.text().split('\n').nth(line_index)?;
             let mut line_x = 0.0;
             let mut char_offset = None;
             for (offset, character) in line.char_indices() {
@@ -443,13 +196,13 @@ mod appkit_example {
             }
             let char_offset = char_offset?;
             let line_start = editor
-                .text
+                .text()
                 .split_inclusive('\n')
                 .take(line_index)
                 .map(str::len)
                 .sum::<usize>();
             let utf8_offset = u32::try_from(line_start.checked_add(char_offset)?).ok()?;
-            utf8_offset_in_encoding(&editor.text, utf8_offset, encoding)
+            utf8_offset_in_encoding(editor.text(), utf8_offset, encoding)
         }
     }
 
@@ -463,7 +216,7 @@ mod appkit_example {
                 .ivars()
                 .editor
                 .borrow_mut()
-                .apply_text_event(event);
+                .apply_marked_text_event(event);
             self.view.setNeedsDisplay(true);
         }
 
@@ -522,7 +275,7 @@ mod appkit_example {
     );
 
     fn logical_caret_rect(editor: &Editor, offset: usize) -> NSRect {
-        let (line, x) = line_and_x(&editor.text, offset);
+        let (line, x) = line_and_x(editor.text(), offset);
         NSRect::new(
             NSPoint::new(TEXT_X + x, TEXT_Y + line as f64 * LINE_HEIGHT),
             NSSize::new(2.0, LINE_HEIGHT),
@@ -531,10 +284,10 @@ mod appkit_example {
 
     fn logical_range_rect(editor: &Editor, range: Range<usize>) -> NSRect {
         let start = logical_caret_rect(editor, range.start);
-        let first_line_end = editor.text[range.clone()]
+        let first_line_end = editor.text()[range.clone()]
             .find('\n')
             .map_or(range.end, |offset| range.start + offset);
-        let width = text_width(&editor.text[range.start..first_line_end]);
+        let width = text_width(&editor.text()[range.start..first_line_end]);
         NSRect::new(start.origin, NSSize::new(width.max(1.0), LINE_HEIGHT))
     }
 
@@ -622,58 +375,6 @@ mod appkit_example {
             app.activate();
             app.run();
         });
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::Editor;
-        use ui_events::edit::EditCommandEvent;
-        use ui_events::text::{CompositionState, TextInputEvent, TextRange};
-
-        fn editor_with_caret(text: &str, caret: usize) -> Editor {
-            Editor {
-                text: text.into(),
-                anchor: caret,
-                active: caret,
-                composition: None,
-                revision: 0,
-            }
-        }
-
-        #[test]
-        fn composition_snapshots_replace_the_previous_marked_text() {
-            let mut editor = editor_with_caret("ab", 1);
-            editor.apply_text_event(TextInputEvent::CompositionUpdate(
-                CompositionState::new("🙂").with_selection(TextRange::new(4, 4)),
-            ));
-            assert_eq!(editor.text, "a🙂b");
-            assert_eq!(editor.composition, Some(1..5));
-            assert_eq!((editor.anchor, editor.active), (5, 5));
-
-            editor.apply_text_event(TextInputEvent::composition("日本"));
-            assert_eq!(editor.text, "a日本b");
-            assert_eq!(editor.composition, Some(1..7));
-        }
-
-        #[test]
-        fn committed_text_replaces_the_active_composition() {
-            let mut editor = editor_with_caret("ab", 1);
-            editor.apply_text_event(TextInputEvent::composition("に"));
-            editor.apply_text_event(TextInputEvent::insert("日"));
-            assert_eq!(editor.text, "a日b");
-            assert_eq!(editor.composition, None);
-            assert_eq!((editor.anchor, editor.active), (4, 4));
-        }
-
-        #[test]
-        fn navigation_and_deletion_respect_utf8_boundaries() {
-            let mut editor = editor_with_caret("a🙂b", 5);
-            assert!(editor.apply_edit_command(EditCommandEvent::MoveBackward));
-            assert_eq!((editor.anchor, editor.active), (1, 1));
-            assert!(editor.apply_edit_command(EditCommandEvent::DeleteForward));
-            assert_eq!(editor.text, "ab");
-            assert_eq!((editor.anchor, editor.active), (1, 1));
-        }
     }
 }
 
