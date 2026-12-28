@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "ui-events",
+    "ui-events-android",
     "ui-events-apple-common",
     "ui-events-appkit",
     "ui-events-uikit",
