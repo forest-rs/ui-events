@@ -14,6 +14,12 @@ UI Events UIKit has not yet been published.
 
 This release has an [MSRV][] of 1.85.
 
+### Migration
+
+- `UIKitInputResponder::handle_touch_set` and `handle_press_set` now return the unhandled subset instead of an aggregate disposition. Forward only a returned `Some(set)` to the matching superclass callback with the original event.
+- Pass monotonic host nanoseconds as the last argument to the pinch and rotation helpers.
+- Both responders track primary contacts per pointer kind. Call `clear_pointer_state` when detaching a view that may miss cancellation.
+
 ### Fixed
 
 - Pass Foundation’s `NSNotFound` to omit the marked-text selection. An invalid range now rejects the update.

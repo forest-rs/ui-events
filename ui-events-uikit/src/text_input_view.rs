@@ -30,14 +30,15 @@ use ui_text_input::{
 };
 
 use crate::input_responder::UIKitInputResponderHost;
+use crate::input_responder::dispatch_set;
 use crate::text_host::{
     document_range_from_host, first_rect_for_range_from_host, has_text_from_host,
     marked_text_range_from_host, selected_text_range_from_host, text_in_range_from_host,
 };
 use crate::{
-    composition_end_event, composition_update_event_from_nsstring_and_selected_range,
-    delete_backward_text_event, insert_text_event_from_nsstring, keyboard_event_from_uikey,
-    keyboard_event_from_uipress, pointer_event_from_touch, pointer_event_from_touch_and_event,
+    UIKitPointerState, composition_end_event,
+    composition_update_event_from_nsstring_and_selected_range, delete_backward_text_event,
+    insert_text_event_from_nsstring, keyboard_event_from_uikey, keyboard_event_from_uipress,
 };
 
 /// A selection rectangle in `UIKitTextInputView` coordinates.
@@ -244,6 +245,7 @@ impl UIKitNativeSelectionRect {
 #[doc(hidden)]
 pub struct TextInputViewState {
     host: Box<dyn UIKitTextInputViewHost>,
+    pointers: RefCell<UIKitPointerState>,
     input_delegate: RefCell<Weak<ProtocolObject<dyn UITextInputDelegate>>>,
     tokenizer: OnceCell<Retained<UITextInputStringTokenizer>>,
     marked_text_style: RefCell<Option<Retained<NSDictionary<NSAttributedStringKey, AnyObject>>>>,
@@ -253,6 +255,7 @@ impl core::fmt::Debug for TextInputViewState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TextInputViewState")
             .field("host", &"<dyn UIKitTextInputViewHost>")
+            .field("pointers", &self.pointers)
             .field(
                 "input_delegate",
                 &self.input_delegate.borrow().load().is_some(),
@@ -795,6 +798,7 @@ impl UIKitTextInputView {
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TextInputViewState {
             host,
+            pointers: RefCell::default(),
             input_delegate: RefCell::new(Weak::default()),
             tokenizer: OnceCell::new(),
             marked_text_style: RefCell::new(None),
@@ -807,37 +811,48 @@ impl UIKitTextInputView {
 
     /// Notify UIKit immediately before an external host text change.
     pub fn notify_text_will_change(&self) {
-        if let Some(delegate) = self.ivars().input_delegate.borrow().load() {
+        let delegate = self.ivars().input_delegate.borrow().load();
+        if let Some(delegate) = delegate {
             delegate.textWillChange(Some(ProtocolObject::from_ref(self)));
         }
     }
 
     /// Notify UIKit immediately after an external host text change.
     pub fn notify_text_did_change(&self) {
-        if let Some(delegate) = self.ivars().input_delegate.borrow().load() {
+        let delegate = self.ivars().input_delegate.borrow().load();
+        if let Some(delegate) = delegate {
             delegate.textDidChange(Some(ProtocolObject::from_ref(self)));
         }
     }
 
     /// Notify UIKit immediately before an external host selection change.
     pub fn notify_selection_will_change(&self) {
-        if let Some(delegate) = self.ivars().input_delegate.borrow().load() {
+        let delegate = self.ivars().input_delegate.borrow().load();
+        if let Some(delegate) = delegate {
             delegate.selectionWillChange(Some(ProtocolObject::from_ref(self)));
         }
     }
 
     /// Notify UIKit immediately after an external host selection change.
     pub fn notify_selection_did_change(&self) {
-        if let Some(delegate) = self.ivars().input_delegate.borrow().load() {
+        let delegate = self.ivars().input_delegate.borrow().load();
+        if let Some(delegate) = delegate {
             delegate.selectionDidChange(Some(ProtocolObject::from_ref(self)));
         }
     }
 
+    /// Forget active contacts when detaching a view that may miss touch cancellation.
+    pub fn clear_pointer_state(&self) {
+        self.ivars().pointers.borrow_mut().clear();
+    }
+
     fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>) -> EventDisposition {
         let scale_factor = self.ivars().host.pointer_scale_factor();
-        let event = event
-            .and_then(|event| pointer_event_from_touch_and_event(touch, event, scale_factor))
-            .or_else(|| pointer_event_from_touch(touch, scale_factor));
+        let event = self
+            .ivars()
+            .pointers
+            .borrow_mut()
+            .event_from_touch(touch, event, scale_factor);
         event.map_or(EventDisposition::Unhandled, |event: PointerEvent| {
             self.ivars().host.handle_pointer_event(event)
         })
@@ -861,14 +876,9 @@ impl UIKitTextInputView {
         event: Option<&UIEvent>,
         phase: TouchPhase,
     ) {
-        let unhandled = touches
-            .iter()
-            .filter(|touch| !self.handle_touch(touch, event).is_handled())
-            .collect::<Vec<_>>();
-        if unhandled.is_empty() {
+        let Some(unhandled) = dispatch_set(touches, |touch| self.handle_touch(touch, event)) else {
             return;
-        }
-        let unhandled = objc2_foundation::NSSet::from_retained_slice(&unhandled);
+        };
         // SAFETY: these calls invoke the corresponding overridden `UIView` method.
         unsafe {
             match phase {
@@ -895,14 +905,9 @@ impl UIKitTextInputView {
         event: Option<&UIPressesEvent>,
         phase: PressPhase,
     ) {
-        let unhandled = presses
-            .iter()
-            .filter(|press| !self.handle_press(press).is_handled())
-            .collect::<Vec<_>>();
-        if unhandled.is_empty() {
+        let Some(unhandled) = dispatch_set(presses, |press| self.handle_press(press)) else {
             return;
-        }
-        let unhandled = objc2_foundation::NSSet::from_retained_slice(&unhandled);
+        };
         // SAFETY: these calls invoke the corresponding overridden `UIView` method.
         unsafe {
             match phase {

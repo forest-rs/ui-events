@@ -261,8 +261,9 @@ jobs:
       - name: install stable toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ env.RUST_STABLE_VER }}
-          targets: aarch64-apple-ios, aarch64-apple-ios-macabi
+          # The workspace CI pin (1.92) has no prebuilt tvOS standard library.
+          toolchain: "1.100"
+          targets: aarch64-apple-ios, aarch64-apple-ios-macabi, aarch64-apple-tvos
           components: clippy
 
       - name: restore cache
@@ -281,6 +282,16 @@ jobs:
 
       - name: cargo clippy (Mac Catalyst)
         run: cargo clippy -p ui-events-uikit --locked --all-features --target aarch64-apple-ios-macabi -- -D warnings
+
+      - name: cargo test (Mac Catalyst)
+        if: runner.arch == 'ARM64'
+        run: cargo test -p ui-events-uikit --lib --locked --all-features --target aarch64-apple-ios-macabi
+
+      - name: cargo check (tvOS)
+        run: cargo check -p ui-events-uikit --locked --all-features --target aarch64-apple-tvos
+
+      - name: cargo clippy (tvOS)
+        run: cargo clippy -p ui-events-uikit --locked --all-features --target aarch64-apple-tvos -- -D warnings
 
   test-stable:
     name: cargo test

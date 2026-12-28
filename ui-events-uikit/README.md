@@ -37,7 +37,7 @@ hierarchy-backed `UIView` that hosts a caller-owned editor.
 
 Currently supported:
 
-- Pointer (touch/stylus) down/up/move/cancel
+- Pointer (touch/stylus/mouse) down/up/move/cancel
 - Pencil hover enter/move/leave when UIKit reports region phases
 - tvOS remote presses → keyboard
 - Hardware keyboard via `UIPress` + `UIKey`
@@ -75,6 +75,17 @@ Currently supported:
   `RegionMoved`, and `RegionExited`.
 - Finger touches use `button: None`, matching the DOM `TouchEvent` path in
   `ui-events-web`. Active stylus contacts use `PointerButton::Primary`.
+- Indirect-pointer touches map to mouse input, while older indirect touches
+  such as remote trackpads remain touch input.
+- Pointer events created with a `UIEvent` preserve its keyboard modifiers.
+- [`UIKitPointerState`] assigns primary identity to the first active contact
+  of each pointer type. Both responders maintain this state. Use the pair
+  of pointer type and ID to distinguish concurrent finger and Pencil input.
+  Lifting a primary contact does not change the identity of remaining contacts.
+- A custom view can pass a batch to `UIKitInputResponder::handle_touch_set`
+  or `handle_press_set`. Forward only the returned subset to the matching
+  superclass method, preserving the original event. Each item has already
+  been dispatched to the host once.
 - UIKit exposes stylus `rollAngle`, but `ui-events` currently has no roll field.
 - UIKit exposes estimated-property update APIs, but `ui-events` currently has no sample-revision
   metadata for correcting previously emitted stylus samples.
@@ -90,6 +101,8 @@ Currently supported:
 - Two-finger pan gesture recognizers can map to
   `PointerEvent::Scroll` by differencing UIKit's cumulative translation
   against a caller-provided previous translation.
+- Gesture helpers accept a host-provided nanosecond timestamp because UIKit
+  gesture recognizers do not expose their own event timestamp.
 
 ## Text Notes
 

@@ -4,6 +4,7 @@
 //! Reusable UIKit responder for touch, remote, and keyboard input.
 
 use alloc::{boxed::Box, vec::Vec};
+use core::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -13,10 +14,7 @@ use ui_events::keyboard::KeyboardEvent;
 use ui_events::pointer::PointerEvent;
 use ui_events_apple_common::EventDisposition;
 
-use crate::{
-    keyboard_event_from_uikey, keyboard_event_from_uipress, pointer_event_from_touch,
-    pointer_event_from_touch_and_event,
-};
+use crate::{UIKitPointerState, keyboard_event_from_uikey, keyboard_event_from_uipress};
 
 /// Host-side event sink for [`UIKitInputResponder`].
 pub trait UIKitInputResponderHost {
@@ -36,6 +34,7 @@ pub trait UIKitInputResponderHost {
 #[doc(hidden)]
 pub struct InputResponderState {
     host: Box<dyn UIKitInputResponderHost>,
+    pointers: RefCell<UIKitPointerState>,
 }
 
 impl core::fmt::Debug for InputResponderState {
@@ -62,9 +61,7 @@ define_class!(
 
         #[unsafe(method(touchesBegan:withEvent:))]
         fn touches_began(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-            let unhandled = self.unhandled_touches(touches, event);
-            if !unhandled.is_empty() {
-                let unhandled = NSSet::from_retained_slice(&unhandled);
+            if let Some(unhandled) = self.handle_touch_set(touches, event) {
                 // SAFETY: This invokes the overridden method on `UIResponder`.
                 unsafe { msg_send![super(self), touchesBegan: &*unhandled, withEvent: event] }
             }
@@ -72,9 +69,7 @@ define_class!(
 
         #[unsafe(method(touchesMoved:withEvent:))]
         fn touches_moved(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-            let unhandled = self.unhandled_touches(touches, event);
-            if !unhandled.is_empty() {
-                let unhandled = NSSet::from_retained_slice(&unhandled);
+            if let Some(unhandled) = self.handle_touch_set(touches, event) {
                 // SAFETY: This invokes the overridden method on `UIResponder`.
                 unsafe { msg_send![super(self), touchesMoved: &*unhandled, withEvent: event] }
             }
@@ -82,9 +77,7 @@ define_class!(
 
         #[unsafe(method(touchesEnded:withEvent:))]
         fn touches_ended(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-            let unhandled = self.unhandled_touches(touches, event);
-            if !unhandled.is_empty() {
-                let unhandled = NSSet::from_retained_slice(&unhandled);
+            if let Some(unhandled) = self.handle_touch_set(touches, event) {
                 // SAFETY: This invokes the overridden method on `UIResponder`.
                 unsafe { msg_send![super(self), touchesEnded: &*unhandled, withEvent: event] }
             }
@@ -92,9 +85,7 @@ define_class!(
 
         #[unsafe(method(touchesCancelled:withEvent:))]
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-            let unhandled = self.unhandled_touches(touches, event);
-            if !unhandled.is_empty() {
-                let unhandled = NSSet::from_retained_slice(&unhandled);
+            if let Some(unhandled) = self.handle_touch_set(touches, event) {
                 // SAFETY: This invokes the overridden method on `UIResponder`.
                 unsafe { msg_send![super(self), touchesCancelled: &*unhandled, withEvent: event] }
             }
@@ -102,9 +93,7 @@ define_class!(
 
         #[unsafe(method(pressesBegan:withEvent:))]
         fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
-            let unhandled = self.unhandled_presses(presses);
-            if !unhandled.is_empty() {
-                let unhandled = NSSet::from_retained_slice(&unhandled);
+            if let Some(unhandled) = self.handle_press_set(presses) {
                 // SAFETY: This invokes the overridden method on `UIResponder`.
                 unsafe { msg_send![super(self), pressesBegan: &*unhandled, withEvent: event] }
             }
@@ -112,9 +101,7 @@ define_class!(
 
         #[unsafe(method(pressesChanged:withEvent:))]
         fn presses_changed(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
-            let unhandled = self.unhandled_presses(presses);
-            if !unhandled.is_empty() {
-                let unhandled = NSSet::from_retained_slice(&unhandled);
+            if let Some(unhandled) = self.handle_press_set(presses) {
                 // SAFETY: This invokes the overridden method on `UIResponder`.
                 unsafe { msg_send![super(self), pressesChanged: &*unhandled, withEvent: event] }
             }
@@ -122,9 +109,7 @@ define_class!(
 
         #[unsafe(method(pressesEnded:withEvent:))]
         fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
-            let unhandled = self.unhandled_presses(presses);
-            if !unhandled.is_empty() {
-                let unhandled = NSSet::from_retained_slice(&unhandled);
+            if let Some(unhandled) = self.handle_press_set(presses) {
                 // SAFETY: This invokes the overridden method on `UIResponder`.
                 unsafe { msg_send![super(self), pressesEnded: &*unhandled, withEvent: event] }
             }
@@ -132,9 +117,7 @@ define_class!(
 
         #[unsafe(method(pressesCancelled:withEvent:))]
         fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
-            let unhandled = self.unhandled_presses(presses);
-            if !unhandled.is_empty() {
-                let unhandled = NSSet::from_retained_slice(&unhandled);
+            if let Some(unhandled) = self.handle_press_set(presses) {
                 // SAFETY: This invokes the overridden method on `UIResponder`.
                 unsafe { msg_send![super(self), pressesCancelled: &*unhandled, withEvent: event] }
             }
@@ -145,35 +128,36 @@ define_class!(
 impl UIKitInputResponder {
     /// Create a reusable UIKit responder for touch, remote, and keyboard input.
     pub fn new(mtm: MainThreadMarker, host: Box<dyn UIKitInputResponderHost>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(InputResponderState { host });
+        let this = Self::alloc(mtm).set_ivars(InputResponderState {
+            host,
+            pointers: RefCell::new(UIKitPointerState::default()),
+        });
         // SAFETY: `UIResponder` has no additional initialization requirements.
         unsafe { msg_send![super(this), init] }
     }
 
-    /// Translate all touches in a UIKit callback and forward them to the host.
+    /// Dispatch each touch once and return only the touches the host did not handle.
     ///
-    /// Returns [`EventDisposition::Handled`] only when the set is nonempty and
-    /// the host handles every touch. Responder overrides forward each
-    /// unhandled touch without forwarding handled touches again.
+    /// Forward the returned set to the matching superclass callback with the
+    /// original event. An empty input or a fully handled batch returns `None`.
+    #[must_use = "forward the unhandled touches to the matching UIKit callback"]
     pub fn handle_touch_set(
         &self,
         touches: &NSSet<UITouch>,
         event: Option<&UIEvent>,
-    ) -> EventDisposition {
-        if !touches.is_empty() && self.unhandled_touches(touches, event).is_empty() {
-            EventDisposition::Handled
-        } else {
-            EventDisposition::Unhandled
-        }
+    ) -> Option<Retained<NSSet<UITouch>>> {
+        dispatch_set(touches, |touch| self.handle_touch(touch, event))
     }
 
     /// Translate a single `UITouch` and optional `UIEvent`, then forward it to
     /// the host.
     pub fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>) -> EventDisposition {
         let scale_factor = self.ivars().host.pointer_scale_factor();
-        let event = event
-            .and_then(|event| pointer_event_from_touch_and_event(touch, event, scale_factor))
-            .or_else(|| pointer_event_from_touch(touch, scale_factor));
+        let event = self
+            .ivars()
+            .pointers
+            .borrow_mut()
+            .event_from_touch(touch, event, scale_factor);
         if let Some(event) = event {
             self.ivars().host.handle_pointer_event(event)
         } else {
@@ -181,17 +165,19 @@ impl UIKitInputResponder {
         }
     }
 
-    /// Translate all presses in a UIKit callback and forward them to the host.
+    /// Clear contact identity retained across UIKit callbacks.
+    pub fn clear_pointer_state(&self) {
+        self.ivars().pointers.borrow_mut().clear();
+    }
+
+    /// Dispatch each press once and return only the presses the host did not handle.
     ///
-    /// Returns [`EventDisposition::Handled`] only when the set is nonempty and
-    /// the host handles every press. Responder overrides forward each
-    /// unhandled press without forwarding handled presses again.
-    pub fn handle_press_set(&self, presses: &NSSet<UIPress>) -> EventDisposition {
-        if !presses.is_empty() && self.unhandled_presses(presses).is_empty() {
-            EventDisposition::Handled
-        } else {
-            EventDisposition::Unhandled
-        }
+    /// Forward the returned set to the matching superclass callback with the
+    /// original event. An empty input or a fully handled batch returns `None`.
+    #[must_use = "forward the unhandled presses to the matching UIKit callback"]
+    pub fn handle_press_set(&self, presses: &NSSet<UIPress>) -> Option<Retained<NSSet<UIPress>>> {
+        let mtm = MainThreadMarker::from(self);
+        dispatch_set(presses, |press| self.handle_press(press, mtm))
     }
 
     /// Translate a single `UIPress`, preferring attached `UIKey` information
@@ -208,23 +194,57 @@ impl UIKitInputResponder {
             EventDisposition::Unhandled
         }
     }
+}
 
-    fn unhandled_touches(
-        &self,
-        touches: &NSSet<UITouch>,
-        event: Option<&UIEvent>,
-    ) -> Vec<Retained<UITouch>> {
-        touches
-            .iter()
-            .filter(|touch| !self.handle_touch(touch, event).is_handled())
-            .collect()
+// Retain the original native objects so the superclass sees the same contacts.
+pub(crate) fn dispatch_set<T: objc2::Message>(
+    items: &NSSet<T>,
+    mut dispatch: impl FnMut(&T) -> EventDisposition,
+) -> Option<Retained<NSSet<T>>> {
+    let remaining: Vec<_> = items
+        .iter()
+        .filter(|item| !dispatch(item).is_handled())
+        .collect();
+    (!remaining.is_empty()).then(|| NSSet::from_retained_slice(&remaining))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_foundation::NSString;
+
+    #[test]
+    fn mixed_batch_dispatches_once_and_preserves_native_identity() {
+        let first = NSString::from_str("first");
+        let second = NSString::from_str("second");
+        let set = NSSet::from_slice(&[&*first, &*second]);
+        let mut visits = [0, 0];
+        let remaining = dispatch_set(&set, |item| {
+            if core::ptr::eq(item, &*first) {
+                visits[0] += 1;
+                EventDisposition::Handled
+            } else {
+                visits[1] += 1;
+                EventDisposition::Unhandled
+            }
+        })
+        .unwrap();
+        assert_eq!(visits, [1, 1]);
+        assert_eq!(remaining.len(), 1);
+        assert!(core::ptr::eq(&*remaining.iter().next().unwrap(), &*second));
     }
 
-    fn unhandled_presses(&self, presses: &NSSet<UIPress>) -> Vec<Retained<UIPress>> {
-        let mtm = MainThreadMarker::from(self);
-        presses
-            .iter()
-            .filter(|press| !self.handle_press(press, mtm).is_handled())
-            .collect()
+    #[test]
+    fn forward_only_nonempty_remainders() {
+        let empty = NSSet::<NSString>::new();
+        assert!(dispatch_set(&empty, |_| panic!()).is_none());
+        let set = NSSet::from_retained_slice(&[NSString::from_str("a"), NSString::from_str("b")]);
+        assert!(dispatch_set(&set, |_| EventDisposition::Handled).is_none());
+        assert_eq!(
+            dispatch_set(&set, |_| EventDisposition::Unhandled)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }
