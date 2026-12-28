@@ -3,12 +3,12 @@
 
 //! UIKit-specific mapping helpers for building `ui-events` from raw values.
 
-use dpi::{PhysicalPosition, PhysicalSize};
+use dpi::PhysicalPosition;
 use ui_events::keyboard::{Code, Location, Modifiers, NamedKey};
 use ui_events::pointer::{PointerButton, PointerInfo, PointerType};
 pub use ui_events_apple_common::{
-    buttons_from_bitmask, modifiers_from_bools, pointer_info_primary_for_type,
-    pointer_state_from_raw, try_from_button_index,
+    buttons_from_bitmask, key_from_apple_strings, modifiers_from_bools,
+    pointer_info_primary_for_type, pointer_state_from_raw, try_from_button_index,
 };
 
 #[cfg(feature = "std")]
@@ -23,21 +23,6 @@ fn sine(angle: f64) -> f64 {
 
 #[cfg(all(not(feature = "std"), not(feature = "libm")))]
 compile_error!("ui-events-uikit requires either the `std` or `libm` feature");
-
-#[allow(
-    dead_code,
-    reason = "Used on iOS/tvOS targets and by unit tests for UIKit contact geometry"
-)]
-fn contact_geometry_from_points(
-    width_points: Option<f64>,
-    height_points: Option<f64>,
-    scale_factor: f64,
-) -> PhysicalSize<f64> {
-    PhysicalSize {
-        width: width_points.unwrap_or(1.0) * scale_factor,
-        height: height_points.unwrap_or(1.0) * scale_factor,
-    }
-}
 
 #[allow(
     dead_code,
@@ -547,28 +532,6 @@ mod tests {
         // altitude = 0 => sin=0 (parallel)
         let p = pressure_from_force(true, Some(1.0), Some(2.0), Some(0.0), true);
         assert!((p - 0.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn contact_geometry_defaults_to_single_pixel() {
-        assert_eq!(
-            contact_geometry_from_points(None, None, 2.0),
-            PhysicalSize {
-                width: 2.0,
-                height: 2.0,
-            }
-        );
-    }
-
-    #[test]
-    fn contact_geometry_scales_explicit_points() {
-        assert_eq!(
-            contact_geometry_from_points(Some(3.0), Some(4.0), 1.5),
-            PhysicalSize {
-                width: 4.5,
-                height: 6.0,
-            }
-        );
     }
 
     #[test]

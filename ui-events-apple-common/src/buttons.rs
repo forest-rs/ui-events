@@ -7,6 +7,8 @@ use ui_events::pointer::{PointerButton, PointerButtons};
 ///
 /// Common mapping: 0=Primary (left), 1=Secondary (right), 2=Auxiliary
 /// (middle), 3=X1, 4=X2; higher indices map to B7..B32 when possible.
+/// Index 5 is left unmapped because [`PointerButton::PenEraser`] requires
+/// device context and must not be inferred from a generic mouse button number.
 pub fn try_from_button_index(i: i64) -> Option<PointerButton> {
     Some(match i {
         0 => PointerButton::Primary,
@@ -14,7 +16,7 @@ pub fn try_from_button_index(i: i64) -> Option<PointerButton> {
         2 => PointerButton::Auxiliary,
         3 => PointerButton::X1,
         4 => PointerButton::X2,
-        5 => PointerButton::PenEraser,
+        5 => return None,
         6 => PointerButton::B7,
         7 => PointerButton::B8,
         8 => PointerButton::B9,
@@ -69,5 +71,11 @@ mod tests {
         assert!(buttons.contains(PointerButton::Primary));
         assert!(buttons.contains(PointerButton::Secondary));
         assert!(buttons.contains(PointerButton::X2));
+    }
+
+    #[test]
+    fn sixth_generic_mouse_button_is_not_a_pen_eraser() {
+        assert_eq!(try_from_button_index(5), None);
+        assert!(!buttons_from_bitmask(1 << 5).contains(PointerButton::PenEraser));
     }
 }

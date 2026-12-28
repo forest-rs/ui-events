@@ -6,6 +6,7 @@
 
 // cfg is handled at the module declaration in lib.rs
 
+use alloc::collections::BTreeMap;
 use alloc::string::ToString;
 use objc2::runtime::{AnyObject, Sel};
 use objc2_app_kit::{
@@ -17,13 +18,80 @@ use crate::mapping as map;
 use ui_events::edit::EditCommandEvent;
 use ui_events::keyboard::{Code, Key, KeyState, KeyboardEvent, Location, NamedKey};
 use ui_events::pointer::{
-    PointerButtonEvent, PointerEvent, PointerGesture, PointerGestureEvent, PointerScrollEvent,
-    PointerType, PointerUpdate,
+    PointerButtonEvent, PointerEvent, PointerGesture, PointerGestureEvent, PointerInfo,
+    PointerScrollEvent, PointerType, PointerUpdate,
 };
 use ui_events::text::TextInputEvent;
 
 mod keycodes;
 use keycodes as vk;
+
+/// Stateful keyboard translation for an AppKit responder lifecycle.
+///
+/// AppKit reports aggregate modifier flags. This tracker combines those flags
+/// with the side-specific virtual key in each `flagsChanged:` callback so
+/// releasing one side while the other remains held still produces `KeyUp`.
+#[derive(Clone, Debug, Default)]
+pub struct AppKitKeyboardState {
+    pressed_modifiers: u8,
+}
+
+impl AppKitKeyboardState {
+    /// Translate an AppKit keyboard event while tracking sided modifier state.
+    pub fn event_from_nsevent(&mut self, event: &NSEvent) -> Option<KeyboardEvent> {
+        let mut translated = keyboard_event_from_nsevent(event)?;
+        if event.r#type() == NSEventType::FlagsChanged {
+            let (_, _, _, flag) = map_modifier_toggle(event.keyCode())?;
+            translated.state =
+                self.resolve_modifier(event.keyCode(), event.modifierFlags().contains(flag))?;
+        }
+        Some(translated)
+    }
+
+    /// Forget all tracked modifier keys, for example after losing focus.
+    pub fn clear(&mut self) {
+        self.pressed_modifiers = 0;
+    }
+
+    fn resolve_modifier(&mut self, key_code: u16, aggregate_down: bool) -> Option<KeyState> {
+        // Caps Lock reports a latched state directly and has no left/right peer.
+        if key_code == vk::CAPS_LOCK {
+            return Some(if aggregate_down {
+                KeyState::Down
+            } else {
+                KeyState::Up
+            });
+        }
+        let (bit, pair) = modifier_state_bits(key_code)?;
+        if !aggregate_down {
+            // Neither side is held, even if we missed the peer's release.
+            self.pressed_modifiers &= !pair;
+            return Some(KeyState::Up);
+        }
+        if self.pressed_modifiers & bit == 0 {
+            self.pressed_modifiers |= bit;
+            Some(KeyState::Down)
+        } else {
+            self.pressed_modifiers &= !bit;
+            Some(KeyState::Up)
+        }
+    }
+}
+
+fn modifier_state_bits(key_code: u16) -> Option<(u8, u8)> {
+    let index = match key_code {
+        vk::SHIFT => 0,
+        vk::RIGHT_SHIFT => 1,
+        vk::CONTROL => 2,
+        vk::RIGHT_CONTROL => 3,
+        vk::OPTION => 4,
+        vk::RIGHT_OPTION => 5,
+        vk::COMMAND => 6,
+        vk::RIGHT_COMMAND => 7,
+        _ => return None,
+    };
+    Some((1 << index, 0b11 << (index & !1)))
+}
 
 fn mods_has(flags: NSEventModifierFlags, bit: NSEventModifierFlags) -> bool {
     flags.contains(bit)
@@ -36,27 +104,83 @@ fn pointer_type_from_pointing_device(pointing_device: NSPointingDeviceType) -> P
     }
 }
 
-fn pen_pointer_info_for_mouse_event(
-    subtype: NSEventSubtype,
-    pointing_device: NSPointingDeviceType,
-    unique_id: u64,
-    device_id: u64,
-) -> Option<ui_events::pointer::PointerInfo> {
-    (subtype == NSEventSubtype::TabletPoint
-        && matches!(
-            pointing_device,
-            NSPointingDeviceType::Pen | NSPointingDeviceType::Eraser
-        ))
-    .then(|| {
-        map::pointer_info_from_platform_ids(PointerType::Pen, Some(unique_id), Some(device_id))
-    })
+/// Tablet tools currently in proximity for one AppKit input stream.
+///
+/// Feed proximity and point events to the same instance. AppKit supplies the
+/// tool type and persistent identifier only on proximity events. Point samples
+/// without a matching entry use a pen with no persistent identifier.
+#[derive(Clone, Debug, Default)]
+pub struct AppKitPointerState {
+    tools: BTreeMap<u64, TabletTool>,
 }
 
-fn pen_buttons_mask(pointing_device: NSPointingDeviceType, buttons_mask: u64) -> u64 {
+#[derive(Clone, Copy, Debug)]
+struct TabletTool {
+    device: NSPointingDeviceType,
+    pointer: PointerInfo,
+}
+
+impl TabletTool {
+    fn new(id: u64, device: NSPointingDeviceType, unique: u64) -> Self {
+        Self {
+            device,
+            pointer: map::pointer_info_from_platform_ids(
+                pointer_type_from_pointing_device(device),
+                Some(id),
+                (unique != 0).then_some(unique),
+            ),
+        }
+    }
+}
+
+impl AppKitPointerState {
+    /// Forget tools when detaching or losing events from the input stream.
+    pub fn clear(&mut self) {
+        self.tools.clear();
+    }
+
+    fn proximity(
+        &mut self,
+        id: u64,
+        device: NSPointingDeviceType,
+        unique: u64,
+        entering: bool,
+    ) -> PointerEvent {
+        let tool = TabletTool::new(id, device, unique);
+        if entering {
+            self.tools.insert(id, tool);
+            PointerEvent::Enter(tool.pointer)
+        } else {
+            PointerEvent::Leave(self.tools.remove(&id).unwrap_or(tool).pointer)
+        }
+    }
+
+    fn point(&self, id: u64) -> TabletTool {
+        self.tools
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| TabletTool::new(id, NSPointingDeviceType::Pen, 0))
+    }
+}
+
+fn set_eraser_contact_button(
+    state: &mut ui_events::pointer::PointerState,
+    pointing_device: NSPointingDeviceType,
+    active: bool,
+) {
     if pointing_device == NSPointingDeviceType::Eraser {
-        buttons_mask | (1_u64 << 5)
-    } else {
-        buttons_mask
+        state
+            .buttons
+            .remove(ui_events::pointer::PointerButton::Primary);
+        if active {
+            state
+                .buttons
+                .insert(ui_events::pointer::PointerButton::PenEraser);
+        } else {
+            state
+                .buttons
+                .remove(ui_events::pointer::PointerButton::PenEraser);
+        }
     }
 }
 
@@ -64,7 +188,7 @@ fn pen_transition_button(
     pointing_device: NSPointingDeviceType,
     button_number: i64,
 ) -> Option<ui_events::pointer::PointerButton> {
-    if pointing_device == NSPointingDeviceType::Eraser {
+    if pointing_device == NSPointingDeviceType::Eraser && button_number == 0 {
         Some(ui_events::pointer::PointerButton::PenEraser)
     } else {
         map::try_from_button_index(button_number)
@@ -100,10 +224,10 @@ fn click_count_for_mouse_button_event(
     }
 }
 
-fn pen_pointer_info_for_mouse_nsevent(
+fn tablet_subtype(
     event_type: NSEventType,
-    read_pen_pointer_info: impl FnOnce() -> Option<ui_events::pointer::PointerInfo>,
-) -> Option<ui_events::pointer::PointerInfo> {
+    read_subtype: impl FnOnce() -> NSEventSubtype,
+) -> Option<NSEventSubtype> {
     match event_type {
         NSEventType::LeftMouseDown
         | NSEventType::RightMouseDown
@@ -114,7 +238,9 @@ fn pen_pointer_info_for_mouse_nsevent(
         | NSEventType::MouseMoved
         | NSEventType::LeftMouseDragged
         | NSEventType::RightMouseDragged
-        | NSEventType::OtherMouseDragged => read_pen_pointer_info(),
+        | NSEventType::OtherMouseDragged => Some(read_subtype()),
+        NSEventType::TabletProximity => Some(NSEventSubtype::TabletProximity),
+        NSEventType::TabletPoint => Some(NSEventSubtype::TabletPoint),
         _ => None,
     }
 }
@@ -168,7 +294,7 @@ pub fn keyboard_event_from_nsevent(e: &NSEvent) -> Option<KeyboardEvent> {
     let unmodified_characters = e
         .charactersIgnoringModifiers()
         .map(|chars| chars.to_string());
-    let key_value = key_from_appkit_strings(
+    let key_value = map::key_from_apple_strings(
         named,
         characters.as_deref(),
         unmodified_characters.as_deref(),
@@ -203,8 +329,8 @@ pub fn keyboard_event_from_nsevent(e: &NSEvent) -> Option<KeyboardEvent> {
 /// Other pointer event kinds, including scroll events, use a count of `0`
 /// without querying click metadata from AppKit.
 ///
-/// Mouse events may query AppKit tablet metadata when AppKit reports tablet
-/// mouse-event subtypes. Scroll events do not query tablet metadata.
+/// For eraser detection and persistent tool identity across events, use
+/// [`AppKitPointerState::event_from_nsevent_at_position`].
 ///
 /// Scroll deltas preserve AppKit's `scrollingDeltaX/Y` sign. AppKit already
 /// applies the user's natural-scrolling preference to those values, and this
@@ -231,8 +357,8 @@ pub fn pointer_event_from_nsevent(e: &NSEvent, scale_factor: f64) -> Option<Poin
 /// Other pointer event kinds, including scroll events, use a count of `0`
 /// without querying click metadata from AppKit.
 ///
-/// Mouse events may query AppKit tablet metadata when AppKit reports tablet
-/// mouse-event subtypes. Scroll events do not query tablet metadata.
+/// For eraser detection and persistent tool identity across events, use
+/// [`AppKitPointerState::event_from_nsevent_at_position`].
 ///
 /// Scroll deltas preserve AppKit's `scrollingDeltaX/Y` sign. AppKit already
 /// applies the user's natural-scrolling preference to those values, and this
@@ -246,8 +372,50 @@ pub fn pointer_event_from_nsevent_at_position(
     x_points: f64,
     y_points: f64,
 ) -> Option<PointerEvent> {
-    let ty = e.r#type();
+    AppKitPointerState::default().event_from_nsevent_at_position(
+        e,
+        scale_factor,
+        x_points,
+        y_points,
+    )
+}
 
+impl AppKitPointerState {
+    /// Like [`pointer_event_from_nsevent_at_position`], retaining tablet tool
+    /// identity and eraser mode between proximity entry and exit.
+    pub fn event_from_nsevent_at_position(
+        &mut self,
+        e: &NSEvent,
+        scale_factor: f64,
+        x_points: f64,
+        y_points: f64,
+    ) -> Option<PointerEvent> {
+        let ty = e.r#type();
+        // NSEvent.h separates proximity-only metadata from point-only axes.
+        let tablet = match tablet_subtype(ty, || e.subtype()) {
+            Some(NSEventSubtype::TabletProximity) => {
+                return Some(self.proximity(
+                    e.deviceID() as u64,
+                    e.pointingDeviceType(),
+                    e.uniqueID(),
+                    e.isEnteringProximity(),
+                ));
+            }
+            Some(NSEventSubtype::TabletPoint) => Some(self.point(e.deviceID() as u64)),
+            _ => None,
+        };
+        translate_pointer(e, ty, tablet, scale_factor, x_points, y_points)
+    }
+}
+
+fn translate_pointer(
+    e: &NSEvent,
+    ty: NSEventType,
+    tablet: Option<TabletTool>,
+    scale_factor: f64,
+    x_points: f64,
+    y_points: f64,
+) -> Option<PointerEvent> {
     let flags = e.modifierFlags();
 
     let ctrl = mods_has(flags, NSEventModifierFlags::Control);
@@ -257,15 +425,6 @@ pub fn pointer_event_from_nsevent_at_position(
 
     let timestamp_secs = e.timestamp();
     let click_count = click_count_for_mouse_button_event(ty, || e.clickCount() as i64);
-
-    let pen_pointer_info = pen_pointer_info_for_mouse_nsevent(ty, || {
-        pen_pointer_info_for_mouse_event(
-            e.subtype(),
-            e.pointingDeviceType(),
-            e.uniqueID(),
-            e.deviceID() as u64,
-        )
-    });
 
     let state = |buttons_mask: u64, pressure: Option<f64>, tangential_pressure: Option<f64>| {
         map::pointer_state_from_raw(
@@ -286,21 +445,28 @@ pub fn pointer_event_from_nsevent_at_position(
         )
     };
 
+    // A mouse event with a tablet subtype carries the same axes as tabletPoint:.
+    let tablet_state = |tool: TabletTool, buttons: u64| {
+        let mut current = state(
+            buttons,
+            Some(e.pressure() as f64),
+            Some(e.tangentialPressure() as f64),
+        );
+        set_eraser_contact_button(&mut current, tool.device, buttons & 1 != 0);
+        let tilt = e.tilt();
+        current.orientation = map::orientation_from_tilt_fraction(tilt.x, tilt.y);
+        current
+    };
+
     Some(match ty {
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
-            if let Some(pointer) = pen_pointer_info {
-                let pointing_device = e.pointingDeviceType();
-                let mut state = state(
-                    pen_buttons_mask(pointing_device, e.buttonMask().0 as u64),
-                    Some(e.pressure() as f64),
-                    Some(e.tangentialPressure() as f64),
-                );
-                let tilt = e.tilt();
-                state.orientation = map::orientation_from_tilt_fraction(tilt.x, tilt.y);
-                PointerEvent::Down(ui_events::pointer::PointerButtonEvent {
-                    button: pen_transition_button(pointing_device, e.buttonNumber() as i64),
-                    pointer,
-                    state,
+            if let Some(tool) = tablet {
+                let button = e.buttonNumber() as i64;
+                let buttons = mouse_buttons_after_down(e.buttonMask().0 as u64, button);
+                PointerEvent::Down(PointerButtonEvent {
+                    button: pen_transition_button(tool.device, button),
+                    pointer: tool.pointer,
+                    state: tablet_state(tool, buttons),
                 })
             } else {
                 // `pressedMouseButtons` is AppKit's current global button
@@ -319,19 +485,13 @@ pub fn pointer_event_from_nsevent_at_position(
             }
         }
         NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
-            if let Some(pointer) = pen_pointer_info {
-                let pointing_device = e.pointingDeviceType();
-                let mut state = state(
-                    pen_buttons_mask(pointing_device, e.buttonMask().0 as u64),
-                    Some(e.pressure() as f64),
-                    Some(e.tangentialPressure() as f64),
-                );
-                let tilt = e.tilt();
-                state.orientation = map::orientation_from_tilt_fraction(tilt.x, tilt.y);
-                PointerEvent::Up(ui_events::pointer::PointerButtonEvent {
-                    button: pen_transition_button(pointing_device, e.buttonNumber() as i64),
-                    pointer,
-                    state,
+            if let Some(tool) = tablet {
+                let button = e.buttonNumber() as i64;
+                let buttons = mouse_buttons_after_up(e.buttonMask().0 as u64, button);
+                PointerEvent::Up(PointerButtonEvent {
+                    button: pen_transition_button(tool.device, button),
+                    pointer: tool.pointer,
+                    state: tablet_state(tool, buttons),
                 })
             } else {
                 // `pressedMouseButtons` is AppKit's current global button
@@ -349,21 +509,27 @@ pub fn pointer_event_from_nsevent_at_position(
                 })
             }
         }
-        NSEventType::MouseMoved
+        NSEventType::TabletPoint
+        | NSEventType::MouseMoved
         | NSEventType::LeftMouseDragged
         | NSEventType::RightMouseDragged
         | NSEventType::OtherMouseDragged => {
-            // Pen tablet motion is emitted as `TabletPoint` with richer pressure/tilt data.
-            if pen_pointer_info.is_some() {
-                return None;
+            if let Some(tool) = tablet {
+                PointerEvent::Move(PointerUpdate {
+                    pointer: tool.pointer,
+                    current: tablet_state(tool, e.buttonMask().0 as u64),
+                    coalesced: alloc::vec![],
+                    predicted: alloc::vec![],
+                })
+            } else {
+                let buttons_mask = NSEvent::pressedMouseButtons() as u64;
+                PointerEvent::Move(PointerUpdate {
+                    pointer: map::pointer_info_primary_for_type(PointerType::Mouse),
+                    current: state(buttons_mask, None, None),
+                    coalesced: alloc::vec![],
+                    predicted: alloc::vec![],
+                })
             }
-            let buttons_mask = NSEvent::pressedMouseButtons() as u64;
-            PointerEvent::Move(PointerUpdate {
-                pointer: map::pointer_info_primary_for_type(PointerType::Mouse),
-                current: state(buttons_mask, None, None),
-                coalesced: alloc::vec![],
-                predicted: alloc::vec![],
-            })
         }
         NSEventType::MouseEntered => {
             PointerEvent::Enter(map::pointer_info_primary_for_type(PointerType::Mouse))
@@ -423,41 +589,6 @@ pub fn pointer_event_from_nsevent_at_position(
                 gesture: PointerGesture::Rotate(radians_clockwise),
                 state,
             })
-        }
-        NSEventType::TabletPoint => {
-            let pointing_device = e.pointingDeviceType();
-            let pointer_type = pointer_type_from_pointing_device(pointing_device);
-            let buttons_mask = pen_buttons_mask(pointing_device, e.buttonMask().0 as u64);
-            let pressure = Some(e.pressure() as f64);
-            let tangential = Some(e.tangentialPressure() as f64);
-            let tilt = e.tilt();
-            let mut current = state(buttons_mask, pressure, tangential);
-            current.orientation = map::orientation_from_tilt_fraction(tilt.x, tilt.y);
-            let pointer = map::pointer_info_from_platform_ids(
-                pointer_type,
-                Some(e.uniqueID()),
-                Some(e.deviceID() as u64),
-            );
-            PointerEvent::Move(PointerUpdate {
-                pointer,
-                current,
-                coalesced: alloc::vec![],
-                predicted: alloc::vec![],
-            })
-        }
-        NSEventType::TabletProximity => {
-            let pointing_device = e.pointingDeviceType();
-            let pointer_type = pointer_type_from_pointing_device(pointing_device);
-            let pointer = map::pointer_info_from_platform_ids(
-                pointer_type,
-                Some(e.uniqueID()),
-                Some(e.deviceID() as u64),
-            );
-            if e.isEnteringProximity() {
-                PointerEvent::Enter(pointer)
-            } else {
-                PointerEvent::Leave(pointer)
-            }
         }
         _ => return None,
     })
@@ -746,58 +877,52 @@ fn map_modifier_toggle(code: u16) -> Option<(Code, NamedKey, Location, NSEventMo
     })
 }
 
-fn key_from_appkit_strings(
-    named: Option<NamedKey>,
-    characters: Option<&str>,
-    unmodified_characters: Option<&str>,
-) -> Key {
-    if let Some(named) = named {
-        Key::Named(named)
-    } else if let Some(chars) = characters.and_then(single_character_string) {
-        Key::Character(chars.into())
-    } else if let Some(chars) = unmodified_characters.and_then(single_character_string) {
-        Key::Character(chars.into())
-    } else {
-        Key::Named(NamedKey::Unidentified)
-    }
-}
-
-fn single_character_string(s: &str) -> Option<&str> {
-    (s.chars().count() == 1).then_some(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::cell::Cell;
-    use ui_events::pointer::{PointerButton, PointerId, PointerType};
+    use ui_events::pointer::PointerButton;
     use ui_events::text::{CompositionState, TextTargetRange};
 
     #[test]
-    fn tablet_pen_mouse_events_keep_pen_identity() {
-        let pointer = pen_pointer_info_for_mouse_event(
-            NSEventSubtype::TabletPoint,
-            NSPointingDeviceType::Pen,
-            41,
-            7,
-        )
-        .expect("tablet-pen mouse events should preserve pen identity");
-        assert_eq!(pointer.pointer_type, PointerType::Pen);
-        assert_ne!(pointer.pointer_id, Some(PointerId::PRIMARY));
-        assert!(pointer.persistent_device_id.is_some());
+    fn proximity_tracks_each_tool_until_leave_or_reset() {
+        let mut state = AppKitPointerState::default();
+        let eraser = state.proximity(7, NSPointingDeviceType::Eraser, 41, true);
+        let pen = state.proximity(8, NSPointingDeviceType::Pen, 0, true);
+        let sample = state.point(7);
+        assert_eq!(sample.device, NSPointingDeviceType::Eraser);
+        assert!(matches!(eraser, PointerEvent::Enter(p) if p == sample.pointer));
+        assert!(matches!(pen, PointerEvent::Enter(p) if p == state.point(8).pointer));
+        assert_ne!(sample.pointer.pointer_id, state.point(8).pointer.pointer_id);
+        assert!(sample.pointer.persistent_device_id.is_some());
+        assert!(state.point(8).pointer.persistent_device_id.is_none());
+        let exit = state.proximity(7, NSPointingDeviceType::Eraser, 0, false);
+        assert!(matches!(exit, PointerEvent::Leave(p) if p == sample.pointer));
+        let fallback = state.point(7);
+        assert_eq!(fallback.device, NSPointingDeviceType::Pen);
+        assert_eq!(fallback.pointer.pointer_id, sample.pointer.pointer_id);
+        assert!(fallback.pointer.persistent_device_id.is_none());
+        state.proximity(8, NSPointingDeviceType::Eraser, 42, true);
+        state.clear();
+        assert_eq!(state.point(8).device, NSPointingDeviceType::Pen);
     }
 
     #[test]
-    fn ordinary_mouse_events_do_not_claim_pen_identity() {
-        assert_eq!(
-            pen_pointer_info_for_mouse_event(
-                NSEventSubtype::MouseEvent,
-                NSPointingDeviceType::Pen,
-                41,
-                7,
+    fn tablet_fields_are_selected_by_event_kind() {
+        for (ty, subtype) in [
+            (NSEventType::TabletPoint, NSEventSubtype::TabletPoint),
+            (
+                NSEventType::TabletProximity,
+                NSEventSubtype::TabletProximity,
             ),
-            None
-        );
+        ] {
+            assert_eq!(tablet_subtype(ty, || panic!()), Some(subtype));
+            assert_eq!(
+                tablet_subtype(NSEventType::LeftMouseDragged, || subtype),
+                Some(subtype)
+            );
+        }
+        assert_eq!(tablet_subtype(NSEventType::ScrollWheel, || panic!()), None);
     }
 
     #[test]
@@ -806,6 +931,16 @@ mod tests {
             pen_transition_button(NSPointingDeviceType::Eraser, 0),
             Some(PointerButton::PenEraser)
         );
+    }
+
+    #[test]
+    fn eraser_button_is_present_only_during_contact() {
+        let mut state = ui_events::pointer::PointerState::default();
+        set_eraser_contact_button(&mut state, NSPointingDeviceType::Eraser, true);
+        assert!(state.buttons.contains(PointerButton::PenEraser));
+
+        set_eraser_contact_button(&mut state, NSPointingDeviceType::Eraser, false);
+        assert!(!state.buttons.contains(PointerButton::PenEraser));
     }
 
     #[test]
@@ -851,35 +986,11 @@ mod tests {
     }
 
     #[test]
-    fn pen_pointer_info_is_read_for_mouse_events() {
-        let called = Cell::new(false);
-        let pointer = pen_pointer_info_for_mouse_nsevent(NSEventType::LeftMouseDragged, || {
-            called.set(true);
-            Some(map::pointer_info_from_platform_ids(
-                PointerType::Pen,
-                Some(1),
-                Some(2),
-            ))
-        });
-
-        assert!(pointer.is_some());
-        assert!(called.get());
-    }
-
-    #[test]
-    fn scroll_pen_pointer_info_is_not_read() {
-        let called = Cell::new(false);
-        let pointer = pen_pointer_info_for_mouse_nsevent(NSEventType::ScrollWheel, || {
-            called.set(true);
-            Some(map::pointer_info_from_platform_ids(
-                PointerType::Pen,
-                Some(1),
-                Some(2),
-            ))
-        });
-
-        assert_eq!(pointer, None);
-        assert!(!called.get());
+    fn eraser_side_button_is_not_a_tip_transition() {
+        assert_eq!(
+            pen_transition_button(NSPointingDeviceType::Eraser, 1),
+            Some(PointerButton::Secondary)
+        );
     }
 
     #[test]
@@ -909,9 +1020,61 @@ mod tests {
     }
 
     #[test]
+    fn caps_lock_follows_the_latched_flag() {
+        let mut state = AppKitKeyboardState::default();
+        assert_eq!(
+            state.resolve_modifier(vk::CAPS_LOCK, true),
+            Some(KeyState::Down)
+        );
+        assert_eq!(
+            state.resolve_modifier(vk::CAPS_LOCK, true),
+            Some(KeyState::Down)
+        );
+        assert_eq!(
+            state.resolve_modifier(vk::CAPS_LOCK, false),
+            Some(KeyState::Up)
+        );
+    }
+
+    #[test]
+    fn aggregate_release_recovers_from_a_missed_peer_release() {
+        let mut state = AppKitKeyboardState::default();
+        state.resolve_modifier(vk::SHIFT, true);
+        state.resolve_modifier(vk::RIGHT_SHIFT, false);
+        assert_eq!(
+            state.resolve_modifier(vk::SHIFT, true),
+            Some(KeyState::Down)
+        );
+        state.clear();
+        assert_eq!(
+            state.resolve_modifier(vk::SHIFT, true),
+            Some(KeyState::Down)
+        );
+    }
+
+    #[test]
+    fn sided_modifier_state_resolves_release_while_peer_is_down() {
+        let mut state = AppKitKeyboardState::default();
+
+        assert_eq!(
+            state.resolve_modifier(vk::SHIFT, true),
+            Some(KeyState::Down)
+        );
+        assert_eq!(
+            state.resolve_modifier(vk::RIGHT_SHIFT, true),
+            Some(KeyState::Down)
+        );
+        assert_eq!(state.resolve_modifier(vk::SHIFT, true), Some(KeyState::Up));
+        assert_eq!(
+            state.resolve_modifier(vk::RIGHT_SHIFT, false),
+            Some(KeyState::Up)
+        );
+    }
+
+    #[test]
     fn produced_characters_take_priority_over_unmodified_fallback() {
         assert_eq!(
-            key_from_appkit_strings(None, Some("ß"), Some("s")),
+            map::key_from_apple_strings(None, Some("ß"), Some("s")),
             Key::Character("ß".into())
         );
     }
@@ -919,16 +1082,24 @@ mod tests {
     #[test]
     fn single_unmodified_character_is_used_as_fallback() {
         assert_eq!(
-            key_from_appkit_strings(None, None, Some("a")),
+            map::key_from_apple_strings(None, None, Some("a")),
             Key::Character("a".into())
         );
     }
 
     #[test]
-    fn multi_scalar_characters_fall_back_to_unmodified_character() {
+    fn multi_scalar_characters_are_preserved() {
         assert_eq!(
-            key_from_appkit_strings(None, Some("de"), Some("d")),
-            Key::Character("d".into())
+            map::key_from_apple_strings(None, Some("de"), Some("d")),
+            Key::Character("de".into())
+        );
+    }
+
+    #[test]
+    fn empty_produced_characters_report_a_dead_key() {
+        assert_eq!(
+            map::key_from_apple_strings(None, Some(""), Some("e")),
+            Key::Named(NamedKey::Dead)
         );
     }
 

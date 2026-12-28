@@ -4,12 +4,12 @@
 //! Reusable AppKit responder for keyboard, IME, and edit-command callbacks.
 
 use alloc::boxed::Box;
-use core::cell::OnceCell;
+use core::cell::{OnceCell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSEvent, NSResponder, NSTextInputClient, NSTextInputContext};
+use objc2_app_kit::{NSEvent, NSEventType, NSResponder, NSTextInputClient, NSTextInputContext};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSPoint, NSRange, NSRangePointer, NSRect,
 };
@@ -23,9 +23,9 @@ use ui_text_input::{
 };
 
 use crate::appkit::{
-    composition_end_event, composition_update_event_from_nsobject_and_ranges,
+    AppKitKeyboardState, composition_end_event, composition_update_event_from_nsobject_and_ranges,
     edit_command_event_from_selector, insert_text_event_from_nsobject,
-    insert_text_event_from_nsobject_and_replacement_range, keyboard_event_from_nsevent,
+    insert_text_event_from_nsobject_and_replacement_range,
 };
 use crate::text_host::{
     attributed_substring_for_proposed_range_from_host, character_index_for_point_from_host,
@@ -39,9 +39,10 @@ use crate::text_host::{
 /// edit-command events, plus AppKit-specific coordinate conversions for IME
 /// geometry and hit-testing.
 ///
-/// Text and edit callbacks are authoritative for mutations. Raw
-/// [`KeyboardEvent`] values are still useful for key state and shortcuts, but
-/// hosts should not also insert their produced text.
+/// Text and edit callbacks are authoritative for mutations. The keyboard
+/// callback sees only key downs declined by the input context. Key releases
+/// and modifier changes still reach it independently, so a release can arrive
+/// without a corresponding press.
 pub trait AppKitTextInputResponderHost:
     TextInputHost + TextRangeProvider + TextRangeConverter + TextGeometryProvider + TextHitTestProvider
 {
@@ -67,6 +68,7 @@ pub trait AppKitTextInputResponderHost:
 #[doc(hidden)]
 pub struct TextInputResponderState {
     host: Box<dyn AppKitTextInputResponderHost>,
+    keyboard: RefCell<AppKitKeyboardState>,
     input_context: OnceCell<Retained<NSTextInputContext>>,
 }
 
@@ -74,6 +76,7 @@ impl core::fmt::Debug for TextInputResponderState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TextInputResponderState")
             .field("host", &"<dyn AppKitTextInputResponderHost>")
+            .field("keyboard", &self.keyboard)
             .field("input_context", &self.input_context.get().is_some())
             .finish()
     }
@@ -108,6 +111,7 @@ define_class!(
             // SAFETY: This invokes the overridden method on `NSResponder`.
             let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
             if resigned {
+                self.clear_keyboard_state();
                 self.with_input_context(|input_context| input_context.deactivate());
             }
             resigned
@@ -115,11 +119,7 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            let ime_handled = self
-                .with_input_context(|input_context| input_context.handleEvent(event))
-                .unwrap_or(false);
-            let host_handled = self.handle_keyboard_nsevent(event).is_handled();
-            if !ime_handled && !host_handled {
+            if !self.handle_keyboard_nsevent(event).is_handled() {
                 // SAFETY: This invokes the overridden method on `NSResponder`.
                 unsafe { msg_send![super(self), keyDown: event] }
             }
@@ -298,6 +298,7 @@ impl AppKitTextInputResponder {
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TextInputResponderState {
             host,
+            keyboard: RefCell::default(),
             input_context: OnceCell::new(),
         });
         // SAFETY: `NSResponder` has no additional initialization requirements.
@@ -312,14 +313,34 @@ impl AppKitTextInputResponder {
         this
     }
 
-    /// Translate an AppKit keyboard `NSEvent`, forward it to the host, and
-    /// return the host's disposition.
+    /// Route a keyboard event exactly as the responder callbacks do.
     ///
-    /// Events this adapter cannot translate are [`EventDisposition::Unhandled`].
+    /// Key downs go to the input context first. A consumed key down stops
+    /// routing even when the IME only moves the candidate selection and emits
+    /// no text. A custom view calling this method should not also offer the
+    /// same event to the input context. Forward only unhandled events.
     pub fn handle_keyboard_nsevent(&self, event: &NSEvent) -> EventDisposition {
-        keyboard_event_from_nsevent(event).map_or(EventDisposition::Unhandled, |event| {
-            self.ivars().host.handle_keyboard_event(event)
-        })
+        dispatch_keyboard(
+            event.r#type(),
+            || {
+                self.with_input_context(|context| context.handleEvent(event))
+                    .unwrap_or(false)
+            },
+            || {
+                let event = self.ivars().keyboard.borrow_mut().event_from_nsevent(event);
+                event.map_or(EventDisposition::Unhandled, |event| {
+                    self.ivars().host.handle_keyboard_event(event)
+                })
+            },
+        )
+    }
+
+    /// Forget held modifiers without changing marked text or deactivating the IME.
+    ///
+    /// Call this when the window loses key status. AppKit can keep the same
+    /// first responder while another window receives the key releases.
+    pub fn clear_keyboard_state(&self) {
+        self.ivars().keyboard.borrow_mut().clear();
     }
 
     /// Ask the input context to abandon its current marked text.
@@ -376,5 +397,63 @@ impl AppKitTextInputResponder {
     fn notify_text_state_changed(&self) {
         self.notify_selection_changed();
         self.invalidate_character_coordinates();
+    }
+}
+
+fn dispatch_keyboard(
+    kind: NSEventType,
+    input_context: impl FnOnce() -> bool,
+    fallback: impl FnOnce() -> EventDisposition,
+) -> EventDisposition {
+    if kind == NSEventType::KeyDown && input_context() {
+        EventDisposition::Handled
+    } else {
+        fallback()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_navigation_can_consume_a_key_without_a_text_callback() {
+        let result = dispatch_keyboard(
+            NSEventType::KeyDown,
+            || true,
+            || panic!("duplicate host action"),
+        );
+        assert_eq!(result, EventDisposition::Handled);
+    }
+
+    #[test]
+    fn declined_key_down_uses_the_host_disposition() {
+        for disposition in [EventDisposition::Handled, EventDisposition::Unhandled] {
+            let called = core::cell::Cell::new(false);
+            let result = dispatch_keyboard(
+                NSEventType::KeyDown,
+                || {
+                    called.set(true);
+                    false
+                },
+                || {
+                    assert!(called.get());
+                    disposition
+                },
+            );
+            assert_eq!(result, disposition);
+        }
+    }
+
+    #[test]
+    fn releases_and_modifier_changes_bypass_the_input_context() {
+        for kind in [NSEventType::KeyUp, NSEventType::FlagsChanged] {
+            let result = dispatch_keyboard(
+                kind,
+                || panic!("unexpected IME routing"),
+                || EventDisposition::Unhandled,
+            );
+            assert_eq!(result, EventDisposition::Unhandled);
+        }
     }
 }
