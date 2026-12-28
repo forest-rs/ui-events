@@ -1,0 +1,23 @@
+[package]
+name = "example-text-editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ui-events.workspace = true
+ui-text-input.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+ui-events-apple-common = { workspace = true, features = ["std"] }
+ui-events-wayland = { path = "../../ui-events-wayland" }
+ui-events-web.workspace = true
+ui-events-windows = { workspace = true, features = ["std"] }
+ui-events-winit = { path = "../../ui-events-winit" }
+winit = "0.30.10"

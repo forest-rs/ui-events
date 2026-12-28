@@ -330,6 +330,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-text-editor"
+version = "0.3.0"
+dependencies = [
+ "ui-events",
+ "ui-events-apple-common",
+ "ui-events-wayland",
+ "ui-events-web",
+ "ui-events-windows",
+ "ui-events-winit",
+ "ui-text-input",
+ "winit",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1137,6 +1151,7 @@ name = "simple"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "example-text-editor",
  "ui-events",
  "ui-events-apple-common",
  "ui-events-web",
@@ -1159,6 +1174,7 @@ name = "simple_text_appkit"
 version = "0.3.0"
 dependencies = [
  "dpi",
+ "example-text-editor",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
