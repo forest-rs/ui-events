@@ -148,7 +148,7 @@ pub(crate) fn range_to_nsrange(range: TextTargetRange) -> NSRange {
     NSRange::new(start, length)
 }
 
-pub(crate) fn not_found_range() -> NSRange {
+fn not_found_range() -> NSRange {
     NSRange::new(ns_not_found(), 0)
 }
 
@@ -259,10 +259,25 @@ mod tests {
 
     #[test]
     fn absent_marked_range_uses_foundations_sentinel() {
-        assert_eq!(
-            super::not_found_range(),
-            NSRange::new(objc2_foundation::NSNotFound as usize, 0)
-        );
+        struct EmptyHost;
+        impl TextInputHost for EmptyHost {
+            fn text_input_snapshot(&self) -> TextInputSnapshot {
+                TextInputSnapshot::new()
+            }
+        }
+        impl TextRangeConverter for EmptyHost {
+            fn convert_range(
+                &self,
+                _: TextTargetRange,
+                _: TextRangeEncoding,
+            ) -> Option<TextTargetRange> {
+                panic!("no range to convert")
+            }
+        }
+
+        let absent = NSRange::new(objc2_foundation::NSNotFound as usize, 0);
+        assert_eq!(marked_range_from_host(&EmptyHost), absent);
+        assert_eq!(selected_range_from_host(&EmptyHost), absent);
     }
 
     #[test]

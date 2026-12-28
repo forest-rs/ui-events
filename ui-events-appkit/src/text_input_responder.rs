@@ -152,18 +152,6 @@ define_class!(
                 self.handle_text_event(event);
             }
         }
-
-        #[unsafe(method(setMarkedText:selectedRange:))]
-        unsafe fn set_marked_text_selected_range(&self, text: &AnyObject, selected_range: NSRange) {
-            let replacement_range = crate::text_host::not_found_range();
-            if let Some(event) = composition_update_event_from_nsobject_and_ranges(
-                text,
-                selected_range,
-                replacement_range,
-            ) {
-                self.handle_text_event(event);
-            }
-        }
     }
 
     #[allow(

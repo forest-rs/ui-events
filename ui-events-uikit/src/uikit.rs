@@ -549,17 +549,18 @@ pub fn composition_update_event_from_nsstring(text: &NSString) -> TextInputEvent
 /// composition update event.
 ///
 /// This is intended for `UITextInput::setMarkedText:selectedRange:`.
-/// Foundation’s `NSNotFound` and the legacy `usize::MAX` sentinel omit the selection.
+/// Only Foundation’s `NSNotFound` omits the selection. Invalid ranges reject the update.
 pub fn composition_update_event_from_nsstring_and_selected_range(
     text: &NSString,
     selected_range: NSRange,
 ) -> Option<TextInputEvent> {
-    let text = text.to_string();
-    let (selection_location, selection_length) = optional_location_length(selected_range);
+    if selected_range.location == objc2_foundation::NSNotFound as usize {
+        return Some(composition_update_event_from_nsstring(text));
+    }
     ui_events_apple_common::text::composition_update_event_with_utf16_selection(
-        text,
-        selection_location,
-        selection_length,
+        text.to_string(),
+        Some(u32::try_from(selected_range.location).ok()?),
+        Some(u32::try_from(selected_range.length).ok()?),
     )
 }
 
@@ -568,15 +569,24 @@ pub const fn composition_end_event() -> TextInputEvent {
     ui_events_apple_common::text::composition_end_event()
 }
 
-fn optional_location_length(range: NSRange) -> (Option<u32>, Option<u32>) {
-    if range.location == objc2_foundation::NSNotFound as usize || range.location == usize::MAX {
-        return (None, None);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_foundation_not_found_omits_the_selection() {
+        let text = NSString::from_str("に");
+        let update = |location| {
+            composition_update_event_from_nsstring_and_selected_range(
+                &text,
+                NSRange::new(location, 0),
+            )
+        };
+        assert_eq!(
+            update(objc2_foundation::NSNotFound as usize),
+            Some(composition_update_event_from_nsstring(&text))
+        );
+        assert_eq!(update(usize::MAX), None);
+        assert_eq!(update(2), None);
     }
-    let Some(location) = u32::try_from(range.location).ok() else {
-        return (Some(u32::MAX), None);
-    };
-    let Some(length) = u32::try_from(range.length).ok() else {
-        return (Some(location), None);
-    };
-    (Some(location), Some(length))
 }

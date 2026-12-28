@@ -16,7 +16,7 @@ This release has an [MSRV][] of 1.85.
 
 ### Fixed
 
-- Recognize Foundation’s `NSNotFound` as an absent marked-text selection. The legacy `usize::MAX` value is still accepted.
+- Pass Foundation’s `NSNotFound` to omit the marked-text selection. An invalid range now rejects the update.
 
 ### Added
 
