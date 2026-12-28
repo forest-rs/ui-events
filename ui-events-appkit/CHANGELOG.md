@@ -18,6 +18,10 @@ This release has an [MSRV][] of 1.85.
 
 - Use Foundation’s `NSNotFound` for absent ranges and missed hit tests. Pass `NSNotFound` to omit a replacement target. Unrepresentable explicit ranges now reject the edit.
 
+### Changed
+
+- Use `NSTextInputClient`’s `setMarkedText:selectedRange:replacementRange:` for marked text. The responder no longer implements the deprecated two-argument selector.
+
 ### Added
 
 - AppKit pointer and keyboard adapter helpers.

@@ -984,6 +984,13 @@ mod tests {
     #[test]
     fn invalid_replacement_never_falls_back_to_an_untargeted_insert() {
         let text = NSString::from_str("abc");
+        assert_eq!(
+            insert_text_event_from_nsobject_and_replacement_range(
+                &text,
+                NSRange::new(usize::MAX, 0)
+            ),
+            None
+        );
         let overflow = NSRange::new(u32::MAX as usize, 1);
         assert_eq!(
             insert_text_event_from_nsobject_and_replacement_range(&text, overflow),
