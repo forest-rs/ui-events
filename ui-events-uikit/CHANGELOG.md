@@ -14,6 +14,10 @@ UI Events UIKit has not yet been published.
 
 This release has an [MSRV][] of 1.85.
 
+### Fixed
+
+- Recognize Foundation’s `NSNotFound` as an absent marked-text selection. The legacy `usize::MAX` value is still accepted.
+
 ### Added
 
 - UIKit touch, remote, and keyboard adapter helpers.

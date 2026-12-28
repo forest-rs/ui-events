@@ -14,6 +14,10 @@ UI Events AppKit has not yet been published.
 
 This release has an [MSRV][] of 1.85.
 
+### Fixed
+
+- Use Foundation’s `NSNotFound` for absent ranges and missed hit tests. Pass `NSNotFound` to omit a replacement target. Unrepresentable explicit ranges now reject the edit.
+
 ### Added
 
 - AppKit pointer and keyboard adapter helpers.
