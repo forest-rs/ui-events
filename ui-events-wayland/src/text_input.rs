@@ -287,8 +287,8 @@ pub enum WaylandPreeditError {
 /// Pending text-input-v3 events collected until the compositor's `done` event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WaylandTextInputBatch {
-    preedit: Option<Option<CompositionState>>,
-    commit: Option<Option<String>>,
+    preedit: Option<CompositionState>,
+    commit: Option<String>,
     delete: Option<(u32, u32)>,
 }
 
@@ -304,7 +304,7 @@ impl WaylandTextInputBatch {
         cursor_end: i32,
     ) -> Result<(), WaylandPreeditError> {
         let Some(text) = text else {
-            self.preedit = Some(None);
+            self.preedit = None;
             return Ok(());
         };
         let mut state = CompositionState::new(text);
@@ -325,13 +325,13 @@ impl WaylandTextInputBatch {
                     .ok_or(WaylandPreeditError::InvalidCursorRange)?;
             }
         }
-        self.preedit = Some(Some(state));
+        self.preedit = (!text.is_empty()).then_some(state);
         Ok(())
     }
 
     /// Record a pending `commit_string` event.
     pub fn set_commit_string(&mut self, text: Option<&str>) {
-        self.commit = Some(text.map(ToString::to_string));
+        self.commit = text.filter(|s| !s.is_empty()).map(ToString::to_string);
     }
 
     /// Record a pending `delete_surrounding_text` event.
@@ -341,13 +341,13 @@ impl WaylandTextInputBatch {
 
     /// Consume the pending values in text-input-v3's required `done` order.
     ///
-    /// `had_preedit` describes the editor state before this batch. The returned
-    /// events must be applied atomically by the caller before it refreshes and
-    /// commits surrounding text.
+    /// `zwp_text_input_v3.done` removes the previous preedit first, even when
+    /// no replacement was sent. Pass `had_preedit` from the editor state before
+    /// this batch. Apply all returned events atomically before refreshing and
+    /// committing surrounding text.
     pub fn into_events(self, had_preedit: bool) -> Vec<TextInputEvent> {
-        let has_changes = self.preedit.is_some() || self.commit.is_some() || self.delete.is_some();
         let mut events = Vec::with_capacity(5);
-        if had_preedit && has_changes {
+        if had_preedit {
             events.push(TextInputEvent::composition(""));
             events.push(TextInputEvent::CompositionEnd);
         }
@@ -356,12 +356,10 @@ impl WaylandTextInputBatch {
                 events.push(TextInputEvent::delete_surrounding_utf8(before, after));
             }
         }
-        if let Some(Some(commit)) = self.commit {
-            if !commit.is_empty() {
-                events.push(TextInputEvent::insert(commit));
-            }
+        if let Some(commit) = self.commit {
+            events.push(TextInputEvent::insert(commit));
         }
-        if let Some(Some(preedit)) = self.preedit {
+        if let Some(preedit) = self.preedit {
             events.push(TextInputEvent::CompositionUpdate(preedit));
         }
         events
@@ -470,6 +468,25 @@ mod tests {
                 height: 19
             })
         );
+    }
+
+    #[test]
+    fn done_without_a_replacement_clears_only_an_active_preedit() {
+        for preedit in [None, Some(None), Some(Some(""))] {
+            let mut batch = WaylandTextInputBatch::default();
+            if let Some(text) = preedit {
+                batch.set_preedit(Some("ni"), 2, 2).unwrap();
+                batch.set_preedit(text, 0, 0).unwrap();
+            }
+            assert_eq!(
+                batch.clone().into_events(true),
+                [
+                    TextInputEvent::composition(""),
+                    TextInputEvent::CompositionEnd
+                ]
+            );
+            assert!(batch.into_events(false).is_empty());
+        }
     }
 
     #[test]
